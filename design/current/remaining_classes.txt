@@ -189,19 +189,10 @@ org.apache.kafka.common.internals.ModernStrategy
 org.apache.kafka.common.internals.SecurityManagerCompatibility
 org.apache.kafka.common.internals.UnsupportedStrategy
 org.apache.kafka.common.network.ReauthenticationContext
-org.apache.kafka.common.security.auth.AuthenticateCallbackHandler
 org.apache.kafka.common.network.DelayedResponseAuthenticationException
 org.apache.kafka.common.network.ListenerReconfigurable
 org.apache.kafka.common.utils.internals.ByteBufferUnmapper
-org.apache.kafka.common.security.JaasConfig
-org.apache.kafka.common.security.JaasUtils
-org.apache.kafka.common.security.JaasContext
-org.apache.kafka.common.security.auth.Login
 org.apache.kafka.common.security.authenticator.CredentialCache
-org.apache.kafka.common.security.authenticator.AbstractLogin
-org.apache.kafka.common.security.authenticator.DefaultLogin
-org.apache.kafka.common.security.auth.SaslExtensions
-org.apache.kafka.common.security.auth.SaslExtensionsCallback
 org.apache.kafka.common.security.oauthbearer.OAuthBearerToken
 org.apache.kafka.common.security.oauthbearer.OAuthBearerTokenCallback
 org.apache.kafka.common.security.oauthbearer.internals.OAuthBearerClientInitialResponse
@@ -212,9 +203,6 @@ org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnse
 org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredLoginCallbackHandler
 org.apache.kafka.common.security.auth.SecurityProviderCreator
 org.apache.kafka.common.utils.internals.SecurityUtils
-org.apache.kafka.common.security.authenticator.LoginManager
-org.apache.kafka.common.security.scram.ScramExtensionsCallback
-org.apache.kafka.common.security.authenticator.SaslClientCallbackHandler
 org.apache.kafka.server.authorizer.AuthorizableRequestContext
 org.apache.kafka.common.requests.RequestContext
 org.apache.kafka.common.security.authenticator.SaslInternalConfigs
@@ -236,7 +224,6 @@ org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerVali
 org.apache.kafka.common.security.oauthbearer.internals.unsecured.OAuthBearerUnsecuredValidatorCallbackHandler
 org.apache.kafka.common.security.plain.PlainAuthenticateCallback
 org.apache.kafka.common.security.plain.internals.PlainSaslServer
-org.apache.kafka.common.security.plain.PlainLoginModule
 org.apache.kafka.common.security.plain.internals.PlainServerCallbackHandler
 org.apache.kafka.common.security.scram.ScramCredential
 org.apache.kafka.common.security.scram.ScramCredentialCallback

@@ -208,16 +208,29 @@ test('a delivery callback that saw an error is logged with its message, its code
   assert.deepEqual(entry.error_detail, timeout);
 });
 
-test('a proto KafkaError carries the payload, the bare KafkaError bit and the cause, one level deep', () => {
+test('a proto KafkaError carries the payload, the bare KafkaError bit and the cause chain', () => {
   // A bare KafkaError (Java's KafkaException) shares UNKNOWN_SERVER_ERROR (-1)
   // with UnknownServerError, an ApiError; the bit tells them apart.
   assert.deepEqual(kafkaErrorToProto(new KafkaError('bare')), { code: -1, message: 'bare', bare_kafka_error: true });
   assert.deepEqual(kafkaErrorToProto(new UnknownServerError('api')), { code: -1, message: 'api' });
-  // The cause's class and message, with its own bit, but not its cause.
+  // The cause's class and message, with its own bit and its own cause.
   const inner = new KafkaError({ message: 'inner', cause: new IllegalStateError('deepest') });
   assert.deepEqual(kafkaErrorToProto(new TimeoutError({ message: 'outer', cause: inner })), {
     code: KAFKA_ERROR_CODES.TimeoutError,
     message: 'outer',
+    cause: {
+      code: -1,
+      message: 'inner',
+      bare_kafka_error: true,
+      cause: { code: KAFKA_ERROR_CODES.IllegalStateError, message: 'deepest' },
+    },
+  });
+  // The chain stops at a cause that is not an error of the client's.
+  const plainInner = new KafkaError({ message: 'inner', cause: new Error('plain') });
+  assert.deepEqual(kafkaErrorToProto(new KafkaError({ message: 'outer', cause: plainInner })), {
+    code: -1,
+    message: 'outer',
+    bare_kafka_error: true,
     cause: { code: -1, message: 'inner', bare_kafka_error: true },
   });
   assert.deepEqual(kafkaErrorToProto(new KafkaError({ message: 'outer', cause: new IllegalStateError('inner') })), {

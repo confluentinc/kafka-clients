@@ -148,6 +148,8 @@ where
     /// The configuration is a built [`ConsumerConfig`], and the deserializers
     /// are not configuration keys. Only `group.protocol=consumer` (KIP-848) is
     /// supported.
+    ///
+    /// WARNING: `sasl.jaas.config` hides malformed tokens; `sasl.username` and `sasl.password` replace it.
     // `classic` fails with `LocalUnsupportedOperationError`, the class Java's
     // `ClassicKafkaConsumer` throws for a protocol feature it does not support
     // (consumer-threading.md §20). The deserializers are boxed once behind the

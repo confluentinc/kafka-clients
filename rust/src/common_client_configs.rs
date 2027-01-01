@@ -287,6 +287,50 @@ impl CommonClientConfigs {
         Ok(())
     }
 
+    /// Rust-only, no Java counterpart: `sasl.mechanisms`, librdkafka's name
+    /// for the key Java calls `sasl.mechanism`, is read as that key.
+    ///
+    /// It runs on the properties as they are given, before they are parsed.
+    /// The alias is taken out and, when `sasl.mechanism` is absent, its value
+    /// is kept under that name, so every later reader, check and log line
+    /// sees Java's key only, as does a reader of the configuration's
+    /// originals. librdkafka reads the two names into one property, so both
+    /// may be given when they name the same mechanism; naming two mechanisms
+    /// is refused, so that neither is silently dropped. An alias without a
+    /// value is no alias.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] `sasl.mechanism and sasl.mechanisms cannot name
+    /// different mechanisms`.
+    pub(crate) fn pre_process_sasl_mechanisms(mut originals: ConfigMap) -> Result<ConfigMap, Error> {
+        let Some(alias) = originals.remove(SaslConfigs::SASL_MECHANISMS).flatten() else {
+            return Ok(originals);
+        };
+        match originals.get(SaslConfigs::SASL_MECHANISM) {
+            None => {
+                originals.insert(SaslConfigs::SASL_MECHANISM.to_string(), Some(alias));
+            },
+            // The definition trims a string when it parses it, so the two
+            // names are compared trimmed the same way (`ConfigDef::trim`,
+            // Java's `String.trim()`).
+            Some(mechanism) => {
+                let same = mechanism.as_ref().is_some_and(|mechanism| {
+                    crate::common::config::ConfigDef::trim(&mechanism.to_string())
+                        == crate::common::config::ConfigDef::trim(&alias.to_string())
+                });
+                if !same {
+                    return Err(Error::config_message(format!(
+                        "{} and {} cannot name different mechanisms",
+                        SaslConfigs::SASL_MECHANISM,
+                        SaslConfigs::SASL_MECHANISMS
+                    )));
+                }
+            },
+        }
+        Ok(originals)
+    }
+
     /// Java's `postValidateSaslMechanismConfig`: a SASL `security.protocol`
     /// needs a non-empty `sasl.mechanism`.
     ///
@@ -356,6 +400,70 @@ impl CommonClientConfigs {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Rust-only, no Java counterpart: the checks on `sasl.username` and
+    /// `sasl.password`, librdkafka's form of the credentials that
+    /// `sasl.jaas.config` holds in Java's. It runs after
+    /// [`Self::post_validate_supported_sasl_mechanism`].
+    ///
+    /// Under a SASL `security.protocol` whose mechanism logs in with a user
+    /// name and a password
+    /// ([`SaslConfigs::username_password_login_module`]):
+    ///
+    /// - the two keys and `sasl.jaas.config` are two ways to write the same
+    ///   credentials, so one of the keys next to `sasl.jaas.config` is
+    ///   refused: neither form is silently dropped;
+    /// - one of the two keys without the other is refused, with librdkafka's
+    ///   message.
+    ///
+    /// With neither form set the configuration is accepted, and the client's
+    /// constructor fails where Java's does, loading the JAAS context. Under
+    /// any other `security.protocol` or mechanism the two keys are inert, as
+    /// in librdkafka.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] `sasl.username and sasl.password cannot be set
+    /// together with sasl.jaas.config` or `sasl.username and sasl.password
+    /// must be set`, or the error of a getter.
+    pub(crate) fn post_validate_sasl_username_password(config: &AbstractConfig) -> Result<(), Error> {
+        let security_protocol = config
+            .get_string(Self::SECURITY_PROTOCOL_CONFIG)?
+            .and_then(SecurityProtocol::for_name);
+        if !matches!(
+            security_protocol,
+            Some(SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl)
+        ) {
+            return Ok(());
+        }
+        let uses_username_password = config
+            .get_string(SaslConfigs::SASL_MECHANISM)?
+            .is_some_and(|mechanism| SaslConfigs::username_password_login_module(mechanism).is_some());
+        if !uses_username_password {
+            return Ok(());
+        }
+        let has_username = config.get_password(SaslConfigs::SASL_USERNAME)?.is_some();
+        let has_password = config.get_password(SaslConfigs::SASL_PASSWORD)?.is_some();
+        if !has_username && !has_password {
+            return Ok(());
+        }
+        if config.get_password(SaslConfigs::SASL_JAAS_CONFIG)?.is_some() {
+            return Err(Error::config_message(format!(
+                "{} and {} cannot be set together with {}",
+                SaslConfigs::SASL_USERNAME,
+                SaslConfigs::SASL_PASSWORD,
+                SaslConfigs::SASL_JAAS_CONFIG
+            )));
+        }
+        if !(has_username && has_password) {
+            return Err(Error::config_message(format!(
+                "{} and {} must be set",
+                SaslConfigs::SASL_USERNAME,
+                SaslConfigs::SASL_PASSWORD
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -506,6 +614,164 @@ mod tests {
         );
         let ce = test_config(configs).unwrap_err();
         assert!(ce.to_string().contains(SaslConfigs::SASL_MECHANISM), "{ce}");
+    }
+
+    static SASL_DEF: LazyLock<ConfigDef> = LazyLock::new(|| {
+        let names = SecurityProtocol::names();
+        SaslConfigs::add_client_sasl_support(ConfigDef::new().define_with_validator(
+            CommonClientConfigs::SECURITY_PROTOCOL_CONFIG,
+            Type::String,
+            CommonClientConfigs::DEFAULT_SECURITY_PROTOCOL,
+            ValidString::r#in(&names),
+            Importance::Medium,
+        ))
+    });
+
+    /// A configuration with the client `sasl.*` keys, checked as the client
+    /// configurations check `sasl.username` and `sasl.password`.
+    fn sasl_username_password_config(entries: &[(&str, &str)]) -> Result<AbstractConfig, Error> {
+        let config = AbstractConfig::new(&SASL_DEF, props(entries), false)?;
+        CommonClientConfigs::post_validate_sasl_username_password(&config)?;
+        Ok(config)
+    }
+
+    /// Rust-only (`pre_process_sasl_mechanisms`): `sasl.mechanisms` is taken
+    /// out of the properties and read as `sasl.mechanism`.
+    #[test]
+    fn test_pre_process_sasl_mechanisms() {
+        let run = |entries: &[(&str, &str)]| CommonClientConfigs::pre_process_sasl_mechanisms(props(entries));
+        let mechanism = |originals: &ConfigMap| {
+            assert!(!originals.contains_key(SaslConfigs::SASL_MECHANISMS), "{originals:?}");
+            originals
+                .get(SaslConfigs::SASL_MECHANISM)
+                .map(|value| value.as_ref().map(ToString::to_string))
+        };
+
+        // No alias: the properties are unchanged.
+        let unchanged = props(&[(SaslConfigs::SASL_MECHANISM, "PLAIN"), ("client.id", "a")]);
+        assert_eq!(
+            CommonClientConfigs::pre_process_sasl_mechanisms(unchanged.clone()).unwrap(),
+            unchanged
+        );
+        assert_eq!(mechanism(&run(&[]).unwrap()), None);
+
+        // The alias alone becomes the key, with its value as given.
+        assert_eq!(
+            mechanism(&run(&[(SaslConfigs::SASL_MECHANISMS, " PLAIN")]).unwrap()),
+            Some(Some(" PLAIN".to_string()))
+        );
+
+        // Both names, one mechanism: the key keeps its own value.
+        let both = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, " PLAIN "),
+        ]);
+        assert_eq!(mechanism(&both.unwrap()), Some(Some("PLAIN".to_string())));
+
+        // The comparison trims what the definition trims (`ConfigDef::trim`):
+        // a control character goes, a no-break space stays.
+        let control = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "PLAIN\u{1F}"),
+        ]);
+        assert_eq!(mechanism(&control.unwrap()), Some(Some("PLAIN".to_string())));
+        let no_break_space = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "PLAIN\u{A0}"),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            no_break_space.to_string(),
+            "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms"
+        );
+
+        // Two mechanisms, and a key set to no value beside the alias.
+        const DIFFERENT: &str = "ConfigError: sasl.mechanism and sasl.mechanisms cannot name different mechanisms";
+        let error = run(&[
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+            (SaslConfigs::SASL_MECHANISMS, "SCRAM-SHA-256"),
+        ])
+        .unwrap_err();
+        assert!(error.is_config_error(), "{error:?}");
+        assert_eq!(error.to_string(), DIFFERENT);
+        let mut null_key = props(&[(SaslConfigs::SASL_MECHANISMS, "PLAIN")]);
+        null_key.insert(SaslConfigs::SASL_MECHANISM.to_string(), None);
+        let error = CommonClientConfigs::pre_process_sasl_mechanisms(null_key).unwrap_err();
+        assert_eq!(error.to_string(), DIFFERENT);
+
+        // An alias without a value is taken out and names nothing.
+        let mut null_alias = props(&[("client.id", "a")]);
+        null_alias.insert(SaslConfigs::SASL_MECHANISMS.to_string(), None);
+        let resolved = CommonClientConfigs::pre_process_sasl_mechanisms(null_alias).unwrap();
+        assert_eq!(mechanism(&resolved), None);
+        assert_eq!(resolved, props(&[("client.id", "a")]));
+    }
+
+    /// Rust-only (`post_validate_sasl_username_password`): under a SASL
+    /// protocol with PLAIN, `sasl.username` and `sasl.password` go together
+    /// and replace `sasl.jaas.config`; elsewhere they are inert.
+    #[test]
+    fn test_sasl_username_password_validation() {
+        const JAAS: &str = "org.apache.kafka.common.security.plain.PlainLoginModule required;";
+        const TOGETHER: &str =
+            "ConfigError: sasl.username and sasl.password cannot be set together with sasl.jaas.config";
+        const BOTH: &str = "ConfigError: sasl.username and sasl.password must be set";
+        let sasl = [
+            (CommonClientConfigs::SECURITY_PROTOCOL_CONFIG, "SASL_SSL"),
+            (SaslConfigs::SASL_MECHANISM, "PLAIN"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut entries = sasl.to_vec();
+            entries.extend_from_slice(extra);
+            sasl_username_password_config(&entries)
+        };
+        let (user, pass) = (
+            (SaslConfigs::SASL_USERNAME, "alice"),
+            (SaslConfigs::SASL_PASSWORD, "wonderland"),
+        );
+        let jaas = (SaslConfigs::SASL_JAAS_CONFIG, JAAS);
+
+        // Accepted: either form alone, and neither (the constructor then fails
+        // as Java's does, loading the JAAS context).
+        with(&[user, pass]).unwrap();
+        with(&[jaas]).unwrap();
+        with(&[]).unwrap();
+
+        // One key without the other, with librdkafka's message.
+        for alone in [user, pass] {
+            let error = with(&[alone]).unwrap_err();
+            assert!(error.is_config_error(), "{error:?}");
+            assert_eq!(error.to_string(), BOTH);
+        }
+
+        // Either key next to `sasl.jaas.config`; no message quotes a value.
+        for extra in [vec![jaas, user, pass], vec![jaas, user], vec![jaas, pass]] {
+            let error = with(&extra).unwrap_err();
+            assert!(error.is_config_error(), "{error:?}");
+            assert_eq!(error.to_string(), TOGETHER);
+        }
+
+        // Inert under a protocol without SASL, and for a mechanism that does
+        // not log in with a user name and a password.
+        for inert in [
+            vec![(CommonClientConfigs::SECURITY_PROTOCOL_CONFIG, "SSL"), user],
+            vec![(SaslConfigs::SASL_MECHANISM, "PLAIN"), jaas, pass],
+            vec![(CommonClientConfigs::SECURITY_PROTOCOL_CONFIG, "SASL_PLAINTEXT"), user],
+            vec![
+                (CommonClientConfigs::SECURITY_PROTOCOL_CONFIG, "SASL_PLAINTEXT"),
+                (SaslConfigs::SASL_MECHANISM, "OAUTHBEARER"),
+                jaas,
+                user,
+                pass,
+            ],
+        ] {
+            let config = sasl_username_password_config(&inert).unwrap();
+            // Not read, so still reported as unused.
+            for key in [SaslConfigs::SASL_USERNAME, SaslConfigs::SASL_PASSWORD] {
+                let supplied = inert.iter().any(|(k, _)| *k == key);
+                assert_eq!(config.unused().contains(key), supplied, "{key}: {inert:?}");
+            }
+        }
     }
 
     static BACKOFF_DEF: LazyLock<ConfigDef> = LazyLock::new(|| {

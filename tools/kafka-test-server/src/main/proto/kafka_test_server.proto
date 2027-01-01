@@ -48,6 +48,44 @@ service KafkaClusterService {
   // Waits until every running broker sees exactly the running brokers as
   // alive. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
   rpc WaitForReadyBrokers(WaitForReadyBrokersRequest) returns (WaitForReadyBrokersResponse);
+
+  // Waits until every running broker has applied the metadata the controllers
+  // have when the call arrives, such as a SCRAM user or an ACL created before
+  // it. DEADLINE_EXCEEDED: not reached within `timeout_ms`.
+  rpc EnsureConsistentMetadata(EnsureConsistentMetadataRequest) returns (EnsureConsistentMetadataResponse);
+
+  // Issues a client certificate, signed by the CA that every broker trusts.
+  // The SSL listener asks for one when the cluster has the server property
+  // `listener.name.ssl.ssl.client.auth=required`.
+  rpc CreateClientCertificate(CreateClientCertificateRequest) returns (ClientCertificate);
+}
+
+// The OAuth login server: hands out the tokens that clusters created with
+// `oauth` accept, over HTTP and HTTPS. All tests share it, so every setting
+// belongs to one client, and each test creates a client of its own.
+//
+// Every RPC taking a client id answers NOT_FOUND for an unknown one.
+service OAuthService {
+  // Registers a client. ALREADY_EXISTS: the id is taken. INVALID_ARGUMENT:
+  // unknown algorithm or impossible settings.
+  rpc CreateOAuthClient(CreateOAuthClientRequest) returns (OAuthClient);
+
+  // Replaces all settings of a client, from its next token request on.
+  // INVALID_ARGUMENT: impossible settings.
+  rpc SetTokenSettings(SetTokenSettingsRequest) returns (SetTokenSettingsResponse);
+
+  // Counts what a client has done so far.
+  rpc DescribeOAuthClient(OAuthClientRequest) returns (OAuthClientDescription);
+
+  // Signs the next tokens of a client with a new key. The tokens it already
+  // has stay valid. A broker may refuse the first token with the new key: it
+  // fetches the keys because of it, and accepts a later one.
+  rpc RotateSigningKey(OAuthClientRequest) returns (RotateSigningKeyResponse);
+
+  // Signs an assertion with the client's private key, for clients that send a
+  // finished one (`sasl.oauthbearer.assertion.file`). FAILED_PRECONDITION: the
+  // client has no key pair.
+  rpc SignAssertion(SignAssertionRequest) returns (SignAssertionResponse);
 }
 
 // Runs the command line tools of the Kafka distribution, each in its own JVM.
@@ -165,6 +203,9 @@ message CreateClusterRequest {
   // Server properties of every node, under their Kafka names. They override
   // the server's defaults, not the listeners it sets up.
   map<string, string> server_properties = 5;
+  // Whether the SASL listeners also accept OAUTHBEARER, with the tokens of
+  // OAuthService.
+  bool oauth = 6;
 }
 
 message Cluster {
@@ -177,9 +218,10 @@ message Cluster {
   // PEM certificate of the CA that signed the brokers' certificate, for the
   // SSL and SASL_SSL listeners.
   string ca_certificate_pem = 5;
-  // SASL/PLAIN credentials of the SASL listeners.
-  // A cluster that sets its own
-  // `listener.name.<listener>.plain.sasl.jaas.config` has its own users instead.
+  // The credentials of the SASL listeners, for PLAIN, SCRAM-SHA-256 and
+  // SCRAM-SHA-512. A cluster that sets its own
+  // `listener.name.<listener>.plain.sasl.jaas.config` has its own PLAIN users
+  // instead.
   string sasl_username = 6;
   string sasl_password = 7;
   // The first fatal failure inside the cluster, such as a broker that asked
@@ -234,6 +276,132 @@ message WaitForReadyBrokersRequest {
 }
 
 message WaitForReadyBrokersResponse {}
+
+message EnsureConsistentMetadataRequest {
+  string id = 1;
+  // 0 means 60 seconds.
+  int64 timeout_ms = 2;
+}
+
+message EnsureConsistentMetadataResponse {}
+
+message CreateClientCertificateRequest {
+  // The CN of the certificate: the principal is `User:CN=<common_name>`, with
+  // the escapes of RFC 2253. Empty: `client`.
+  string common_name = 1;
+  // The password of every key store and trust store. Empty: `changeit`.
+  string store_password = 2;
+  // The password of the private key in the key stores, and of the encrypted
+  // PEM key. Empty: the store password.
+  string key_password = 3;
+  // Whether another CA signs it, which no broker trusts. That CA has the name
+  // of the trusted one: Java's clients send only a certificate whose issuer
+  // the broker names.
+  bool untrusted = 4;
+}
+
+// One private key and its certificate, in every format Java's clients read.
+message ClientCertificate {
+  // The key stores hold the key and its chain, under the alias `client`.
+  bytes jks = 1;
+  bytes pkcs12 = 2;
+  // PKCS12 as Java wrote it before 8u301 and 11.0.12: RC2 with a 40-bit key,
+  // triple DES, and a SHA-1 MAC.
+  bytes legacy_pkcs12 = 3;
+  // The certificate, then the certificate of its CA.
+  string certificate_chain_pem = 4;
+  // PKCS#8.
+  string private_key_pem = 5;
+  // PKCS#8, encrypted with AES-256 and the key password.
+  string encrypted_private_key_pem = 6;
+  // The CA of the brokers, also when the certificate is untrusted. As PEM it is
+  // Cluster.ca_certificate_pem.
+  bytes trust_store_jks = 7;
+  bytes trust_store_pkcs12 = 8;
+  // The passwords used.
+  string store_password = 9;
+  string key_password = 10;
+}
+
+message CreateOAuthClientRequest {
+  // The client id, and so the principal `User:<id>` on the brokers. Empty: a
+  // generated one, which no other test uses.
+  string id = 1;
+  // Empty: a generated one.
+  string secret = 2;
+  // RS256 or ES256: also gives the client a key pair, to log in with signed
+  // assertions. Empty: none.
+  string assertion_algorithm = 3;
+  TokenSettings settings = 4;
+}
+
+message OAuthClient {
+  string id = 1;
+  string secret = 2;
+  // PKCS#8 PEM. Empty without `assertion_algorithm`.
+  string private_key_pem = 3;
+  // The same for every client.
+  string token_url = 4;
+  // With the brokers' certificate: Cluster.ca_certificate_pem verifies it.
+  string https_token_url = 5;
+}
+
+// How the login server treats a client. The defaults: it answers at once, with
+// a token the brokers accept.
+message TokenSettings {
+  // 0 means one hour. A token expires at a whole second, so up to one second
+  // earlier. Negative: expired that long ago. A broker allows 30 seconds of
+  // clock difference, so use at most -60000.
+  int64 lifetime_ms = 1;
+  // Empty: the one the clusters expect.
+  string audience = 2;
+  // Whether the signature of the tokens is wrong.
+  bool damaged_signature = 3;
+  // How long every answer takes, a failure too.
+  int64 delay_ms = 4;
+  // What token requests get instead of a token. Absent: nothing fails.
+  TokenFailure failure = 5;
+}
+
+message TokenFailure {
+  // The status to answer with, 400 to 599. 0: the connection is closed without
+  // an answer. Java's HTTP client then sends the request once more by itself.
+  int32 http_status = 1;
+  // How many requests fail; the ones after them get a token. 0: all, until the
+  // settings are replaced.
+  int32 requests = 2;
+}
+
+message SetTokenSettingsRequest {
+  string id = 1;
+  TokenSettings settings = 2;
+}
+
+message SetTokenSettingsResponse {}
+
+message OAuthClientRequest {
+  string id = 1;
+}
+
+message OAuthClientDescription {
+  // Well-formed token requests that named this client, with a wrong secret too.
+  int32 token_requests = 1;
+  int32 tokens_issued = 2;
+}
+
+message RotateSigningKeyResponse {}
+
+message SignAssertionRequest {
+  string id = 1;
+  // As TokenSettings.lifetime_ms, but the login server allows no difference.
+  int64 lifetime_ms = 2;
+  // Empty: `token_url`. The login server also accepts `https_token_url`.
+  string audience = 3;
+}
+
+message SignAssertionResponse {
+  string assertion = 1;
+}
 
 message RunToolRequest {
   // Main class, such as org.apache.kafka.tools.ProducerPerformance.

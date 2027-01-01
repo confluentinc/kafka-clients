@@ -15,3 +15,6 @@
 //! SASL/SCRAM security types (org.apache.kafka.common.security.scram).
 
 pub(crate) mod internals;
+mod scram_extensions_callback;
+
+pub(crate) use scram_extensions_callback::ScramExtensionsCallback;

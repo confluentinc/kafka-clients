@@ -51,6 +51,12 @@ impl ScramMechanism {
             _ => None,
         }
     }
+
+    /// Whether `mechanism_name` names a SCRAM mechanism.
+    #[doc(alias = "org.apache.kafka.common.security.scram.internals.ScramMechanism#isScram")]
+    pub(crate) fn is_scram(mechanism_name: &str) -> bool {
+        Self::for_mechanism_name(mechanism_name).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +75,13 @@ mod tests {
         );
         assert_eq!(ScramMechanism::for_mechanism_name("UNKNOWN"), None);
         assert_eq!(ScramMechanism::for_mechanism_name("scram-sha-256"), None);
+    }
+
+    #[test]
+    fn is_scram_matches_the_mechanism_names() {
+        assert!(ScramMechanism::is_scram("SCRAM-SHA-256"));
+        assert!(ScramMechanism::is_scram("SCRAM-SHA-512"));
+        assert!(!ScramMechanism::is_scram("PLAIN"));
+        assert!(!ScramMechanism::is_scram("scram-sha-256"));
     }
 }

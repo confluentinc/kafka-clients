@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use confluent_kafka::common::Error;
+use confluent_kafka::common::config::SaslConfigs;
 use confluent_kafka::common::serialization::Deserializer;
 use confluent_kafka::consumer::Consumer;
 use confluent_kafka::consumer::ConsumerConfig;
@@ -262,6 +263,63 @@ async fn test_metrics_removed_on_close() {
         .await
         .expect("close");
     assert_metrics_map(&consumer, false);
+}
+
+/// Translated from
+/// `KafkaConsumerTest.testConstructorFailsOnNetworkClientConstructorFailure`,
+/// for `GroupProtocol.CONSUMER` (`CLASSIC` is out of scope,
+/// consumer-threading.md §20). An unknown login module fails the login while
+/// `ClientUtils.createNetworkClient` builds the channel builder, so the
+/// constructor's `KafkaException` has that method's "Failed to create new
+/// NetworkClient" as its cause, and the login failure below it.
+///
+/// Java's chain ends with two more links: `SaslChannelBuilder.configure`
+/// wraps the JDK's `LoginException` as `new KafkaException(e)`, whose message
+/// starts with the JDK class name. The crate has no error for
+/// `LoginException` yet, so the login failure is one Kafka error with the
+/// JDK's text and no cause.
+#[tokio::test(flavor = "multi_thread")]
+#[doc(
+    alias = "org.apache.kafka.clients.consumer.KafkaConsumerTest#testConstructorFailsOnNetworkClientConstructorFailure"
+)]
+async fn test_constructor_fails_on_network_client_constructor_failure() {
+    let props = HashMap::from([
+        (
+            ConsumerConfig::BOOTSTRAP_SERVERS_CONFIG.to_string(),
+            "localhost:9999".to_string(),
+        ),
+        ("security.protocol".to_string(), "SASL_PLAINTEXT".to_string()),
+        (SaslConfigs::SASL_MECHANISM.to_string(), "PLAIN".to_string()),
+        (
+            SaslConfigs::SASL_JAAS_CONFIG.to_string(),
+            "org.example.InvalidLoginModule required ;".to_string(),
+        ),
+        (ConsumerConfig::GROUP_PROTOCOL_CONFIG.to_string(), "consumer".to_string()),
+    ]);
+
+    let e = KafkaConsumer::<String, String>::new(
+        ConsumerConfig::new(&props).unwrap(),
+        StringDeserializer,
+        StringDeserializer,
+    )
+    .expect_err("Should not be able to create the consumer");
+
+    assert!(e.is_kafka_error(), "got {e:?}");
+    assert_eq!("Failed to construct kafka consumer", e.message());
+
+    // The root cause is multiple errors deep.
+    let cause: &Error = std::error::Error::source(&e)
+        .and_then(|e| e.downcast_ref::<Error>())
+        .expect("the constructor's error has a cause");
+    assert!(cause.is_kafka_error(), "got {cause:?}");
+    assert_eq!("Failed to create new NetworkClient", cause.message());
+
+    let cause: &Error = std::error::Error::source(cause)
+        .and_then(|e| e.downcast_ref::<Error>())
+        .expect("the NetworkClient error has a cause");
+    assert!(cause.is_kafka_error(), "got {cause:?}");
+    assert_eq!("No LoginModule found for org.example.InvalidLoginModule", cause.message());
+    assert!(std::error::Error::source(cause).is_none(), "got {cause:?}");
 }
 
 /// Translated from

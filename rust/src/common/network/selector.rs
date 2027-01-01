@@ -98,12 +98,24 @@ impl Wake for ConnectWaker {
 /// The WARN logged when the channel cannot be built after the handshake finished: Java's
 /// `NetworkClient.initiateConnect` line for a `connect()` that threw, with the cause.
 ///
+/// Java's `log.warn("Error connecting to node {}", node, e)` prints the exception with every
+/// "Caused by", so the text holds the error's own `Display`, then that of each
+/// `std::error::Error::source()` in order, each after "; caused by: ". A level whose text repeats
+/// the one above it is kept, as Java prints both.
+///
 /// Tests assert on this text instead of capturing the log (the `log` crate's logger is
 /// process-wide). The item-level `deny(dead_code)` fails the non-test build if the WARN stops
 /// calling this function.
 #[deny(dead_code)]
 fn channel_build_failure_message(id: &str, cause: &io::Error) -> String {
-    format!("Error connecting to node {id}: {cause}")
+    let mut message = format!("Error connecting to node {id}: {cause}");
+    let mut source = std::error::Error::source(cause);
+    while let Some(error) = source {
+        message.push_str("; caused by: ");
+        message.push_str(&error.to_string());
+        source = error.source();
+    }
+    message
 }
 
 /// The state of a channel whose connect failed after `connect()` returned. Java's
@@ -560,6 +572,11 @@ impl Selector {
                     Ok(()) => any_registered = true,
                     // Java builds the channel inside `connect()`, so this failure is thrown to
                     // `NetworkClient.initiateConnect`, which logs it at warn with its cause.
+                    // Java's catch there then marks the node disconnected without going through
+                    // `handleDisconnections`, so it logs neither "Node {} disconnected." nor
+                    // "Connection to node {} ({}) could not be established. Node may not be
+                    // available."; here the failure is reported as a `NotConnected` disconnection,
+                    // so both lines follow the WARN.
                     Err(e) => {
                         kafka_warn!(self.log_context, "{}", channel_build_failure_message(&id, &e));
                         self.disconnected.insert(id.to_string(), not_connected_state(pending.address));
@@ -2889,16 +2906,19 @@ mod tests {
         let mut channel = KafkaChannel::new(
             "0",
             Box::new(crate::common::network::PlaintextTransportLayer::new(stream)),
-            Box::new(ParkingAuthenticator {
-                source: "0".to_string(),
-                complete: false,
-                reauthenticating: false,
-                reauthentication_steps: 0,
-                parked: std::collections::VecDeque::new(),
+            Box::new(|| {
+                Ok(Box::new(ParkingAuthenticator {
+                    source: "0".to_string(),
+                    complete: false,
+                    reauthenticating: false,
+                    reauthentication_steps: 0,
+                    parked: std::collections::VecDeque::new(),
+                }))
             }),
             BUFFER_SIZE,
             Box::new(crate::common::network::DefaultChannelMetadataRegistry::new()),
-        );
+        )
+        .unwrap();
         channel.prepare().await.unwrap();
         assert!(channel.ready());
         assert!(channel.maybe_begin_client_reauthentication(|| 0).await.unwrap());
@@ -3091,23 +3111,42 @@ mod tests {
                 inner: PlaintextTransportLayer::new(stream),
                 gate: Arc::clone(&self.gate),
             });
-            let authenticator = Box::new(crate::common::security::authenticator::SaslClientAuthenticator::new(
+            // The client's login: user name and password in the subject, read
+            // by the client callback handler, as `SaslChannelBuilder` sets up.
+            let subject = crate::common::security::jdk::Subject::default();
+            subject.add_public_credential("alice".to_string());
+            subject.add_private_credential(crate::common::config::types::Password::new("secret"));
+            let mut handler = crate::common::security::authenticator::SaslClientCallbackHandler::default();
+            crate::common::security::auth::AuthenticateCallbackHandler::configure(
+                &mut handler,
+                &crate::common::config::SaslConfigs::default(),
                 "PLAIN",
-                "alice",
-                "secret",
-                id,
-                peer_host,
-                "test-client",
-                Arc::new(SystemTime),
-                LogContext::empty(),
-            ));
-            Ok(KafkaChannel::new(
+                &[],
+            );
+            let handler: Arc<dyn crate::common::security::auth::AuthenticateCallbackHandler> = Arc::new(handler);
+            let (id_owned, host) = (id.to_owned(), peer_host.to_owned());
+            KafkaChannel::new(
                 id,
                 transport_layer,
-                authenticator,
+                Box::new(move || {
+                    crate::common::security::authenticator::SaslClientAuthenticator::new(
+                        Arc::new(std::collections::BTreeMap::new()),
+                        Arc::clone(&handler),
+                        &id_owned,
+                        subject.clone(),
+                        "kafka",
+                        &host,
+                        "PLAIN",
+                        "test-client",
+                        Arc::new(SystemTime),
+                        LogContext::empty(),
+                    )
+                    .map(|authenticator| Box::new(authenticator) as Box<dyn crate::common::network::Authenticator>)
+                    .map_err(crate::common::network::authentication_io_error)
+                }),
                 max_receive_size,
                 metadata_registry,
-            ))
+            )
         }
 
         fn close(&mut self) {}
@@ -3278,6 +3317,69 @@ mod tests {
             "Error connecting to node 0: channel builder exploded",
             channel_build_failure_message("0", &cause)
         );
+
+        // Every cause follows, in order, a level repeating the one above it included.
+        let cause = io::Error::other(crate::common::Error::kafka_message_source(
+            "outer",
+            crate::common::Error::kafka_message_source("outer", crate::common::Error::kafka_message("root")),
+        ));
+        assert_eq!(
+            "Error connecting to node 0: outer; caused by: outer; caused by: root",
+            channel_build_failure_message("0", &cause)
+        );
+    }
+
+    /// A PLAIN login without a password, or without a username, fails each channel the production
+    /// `SaslChannelBuilder` builds. The WARN names the JDK's last cause, as Java's stack trace
+    /// does, and neither credential given in the JAAS string.
+    #[tokio::test]
+    async fn test_channel_build_failure_message_names_the_missing_plain_credential() {
+        let cases = [
+            (
+                "username=\"sel-no-password-user\"",
+                "Could not login: the client is being asked for a password, but the Kafka client code does not \
+                 currently support obtaining a password from the user.",
+                "sel-no-password-user",
+            ),
+            (
+                "password=\"sel-made-up-pw\"",
+                "PLAIN: authorization ID and password must be specified",
+                "sel-made-up-pw",
+            ),
+        ];
+        let server = EchoServer::new().await.unwrap();
+        for (options, last_cause, credential) in cases {
+            let sasl_config = crate::common::config::SaslConfigs {
+                mechanism: "PLAIN".to_string(),
+                jaas_config: Some(crate::common::config::types::Password::new(format!(
+                    "org.apache.kafka.common.security.plain.PlainLoginModule required {options};"
+                ))),
+                ..crate::common::config::SaslConfigs::default()
+            };
+            let builder = crate::common::network::ChannelBuilders::client_channel_builder(
+                crate::common::security::auth::SecurityProtocol::SaslPlaintext,
+                None,
+                Some(&sasl_config),
+                None,
+                "test-client",
+                LogContext::empty(),
+            )
+            .unwrap();
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+            let Err(error) = builder.build_channel(
+                "0",
+                stream,
+                "localhost",
+                BUFFER_SIZE,
+                Box::new(crate::common::network::DefaultChannelMetadataRegistry::new()),
+            ) else {
+                panic!("the channel cannot be built");
+            };
+            let message = channel_build_failure_message("0", &error);
+            assert!(message.ends_with(last_cause), "{message}");
+            assert!(message.contains("; caused by: "), "{message}");
+            assert!(!message.contains(credential), "the WARN printed a credential");
+        }
     }
 
     /// Translated from `SelectorTest.testCantSendWithInProgress`.
@@ -3985,14 +4087,13 @@ mod tests {
                 inner: PlaintextTransportLayer::connected(stream),
                 counts: self.counts.clone(),
             });
-            let authenticator = Box::new(PlaintextAuthenticator::new());
-            Ok(KafkaChannel::new(
+            KafkaChannel::new(
                 id,
                 transport_layer,
-                authenticator,
+                Box::new(|| Ok(Box::new(PlaintextAuthenticator::new()))),
                 max_receive_size,
                 metadata_registry,
-            ))
+            )
         }
 
         fn close(&mut self) {}

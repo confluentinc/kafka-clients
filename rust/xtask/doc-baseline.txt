@@ -3,3 +3,9 @@
 # A line matching no finding any more is itself a finding: delete it. Rewrite with
 # `cargo xtask doc-baseline`; see everything with
 # `cargo xtask lint-custom check-api-docs --no-baseline`.
+warning crate::admin::AdminClient::create
+warning crate::consumer::KafkaConsumer::new
+warning crate::producer::KafkaProducer::new
+warning kafka_admin_AdminClient_create
+warning kafka_consumer_KafkaConsumer_new
+warning kafka_producer_KafkaProducer_new

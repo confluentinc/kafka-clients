@@ -30,12 +30,13 @@ use proto::kafka_cluster_service_client::KafkaClusterServiceClient;
 use super::cluster_config::{ClusterConfig, Type};
 use super::kafka_test_server::{self, KafkaTestServer};
 
-/// The SASL/PLAIN user of every cluster.
+/// The SASL user of every cluster, for PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 pub const SASL_USERNAME: &str = "admin";
 /// The password of [`SASL_USERNAME`].
 pub const SASL_PASSWORD: &str = "admin-secret";
 
-/// How long [`KafkaCluster::wait_for_ready_brokers`] waits.
+/// How long [`KafkaCluster::wait_for_ready_brokers`] and
+/// [`KafkaCluster::ensure_consistent_metadata`] wait.
 const BROKER_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `(major, minor)` Apache Kafka release of the brokers. Lets a test skip
@@ -74,6 +75,7 @@ impl KafkaCluster {
             combined: config.cluster_type == Type::CoKraft,
             disks_per_broker: config.disks_per_broker.into(),
             server_properties: config.server_properties.clone().into_iter().collect(),
+            oauth: config.oauth,
         };
         let cluster = KafkaTestServer::get()
             .call(|channel| async move { KafkaClusterServiceClient::new(channel).create_cluster(request).await })
@@ -250,6 +252,27 @@ impl KafkaCluster {
         };
         self.call_server("wait for the brokers", |channel| async move {
             KafkaClusterServiceClient::new(channel).wait_for_ready_brokers(request).await
+        })
+        .await;
+    }
+
+    /// Waits until every running broker has applied the metadata the
+    /// controllers have now, so that it knows, for example, a SCRAM user
+    /// created before this call — Java
+    /// `ClusterInstance.ensureConsistentMetadata()`.
+    ///
+    /// # Panics
+    ///
+    /// When that takes more than a minute.
+    pub async fn ensure_consistent_metadata(&self) {
+        let request = proto::EnsureConsistentMetadataRequest {
+            id: self.id.clone(),
+            timeout_ms: i64::try_from(BROKER_READY_TIMEOUT.as_millis()).expect("a timeout in i64 ms"),
+        };
+        self.call_server("wait for the metadata", |channel| async move {
+            KafkaClusterServiceClient::new(channel)
+                .ensure_consistent_metadata(request)
+                .await
         })
         .await;
     }
