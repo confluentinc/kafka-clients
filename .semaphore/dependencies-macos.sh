@@ -64,8 +64,6 @@ if [ "${MACOS_ENSURE_ROSETTA:-}" = "true" ]; then
   fi
 fi
 
-export RUST_TEST_THREADS=4
-
 export CONFLUENT_KAFKA_TEST_FUTURE_TIMEOUT=8
 
 echo "=== macOS agent diagnostics (post-install) ==="

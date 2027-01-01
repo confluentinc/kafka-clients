@@ -34,7 +34,7 @@ CARGO_TEST_DOTNET_EXAMPLES = cargo xtask selected-cargo-test --section dotnet.ex
 
 .PHONY: build build-integration-tests build-all-features build-cdylib header \
 	devel-build devel-build-integration-tests devel-build-all-features build-tests-all-features \
-	test test-all-features test-all-features-ssl test-all-features-sasl-ssl \
+	test test-all-features test-all-features-rust test-all-features-ssl test-all-features-sasl-ssl \
 	test-integration test-integration-plaintext test-integration-ssl test-integration-sasl-ssl \
 	test-integration-grpc-python test-integration-grpc-c test-integration-grpc-dotnet \
 	test-integration-grpc-dotnet-aot test-integration-admin-examples-dotnet \
@@ -179,13 +179,15 @@ test: build
 # only, so without it a stale generator or xtask test (Critic 115 R1) stays red
 # without failing `verify`.
 #
-# Part of the root `verify` (through `test`) and of `verify` below, and the CI
-# PLAINTEXT Rust job.
 # It builds nothing in release: no test runs a release artifact. The binding
 # test jobs reuse the same debug build (`devel-build-all-features`).
-test-all-features: build-tests-all-features test-server
+test-all-features-rust: build-tests-all-features test-server
 	$(CARGO_TEST) --all-features -- --skip __grpc
 	$(CARGO_TEST) -p xtask -p generator
+
+# The only caller of `test-kafka-test-server`, so the Linux CI jobs that run this
+# target are where that suite runs; `verify-macos` runs just `test-all-features-rust`.
+test-all-features: test-all-features-rust
 	$(MAKE) test-kafka-test-server
 
 # Functional integration tests only. The performance tests live in their own
@@ -382,8 +384,10 @@ test-integration-perf-macos:
 verify: build-tests-all-features format-check check-generated lint test-all-features
 	$(MAKE) test-integration-perf
 
-# The macOS gate, whose perf tail uses MACOS_P99_LIMIT_MS.
-verify-macos: build-tests-all-features format-check check-generated lint test-all-features
+# The macOS gate: a subset of `verify`, leaving to the Linux jobs of the same
+# pipeline the checks that don't depend on the OS. Its perf tail uses MACOS_P99_LIMIT_MS.
+verify-macos: LINT_ARGS = --without-default-features-clippy
+verify-macos: build-tests-all-features lint test-all-features-rust
 	$(MAKE) test-integration-perf-macos
 
 # Env-driven producer performance benchmark. Configure via environment
@@ -403,9 +407,8 @@ format-check:
 check-generated:
 	cargo xtask check-generated
 
-# LINT_ARGS goes to `cargo xtask lint`: CI passes
-# `--without-default-features-clippy` and runs that pass in another job, through
-# `clippy-default-features`.
+# LINT_ARGS goes to `cargo xtask lint`; `--without-default-features-clippy` is for
+# a caller that runs that pass separately (`clippy-default-features`).
 LINT_ARGS ?=
 lint:
 	cargo xtask lint $(LINT_ARGS)
