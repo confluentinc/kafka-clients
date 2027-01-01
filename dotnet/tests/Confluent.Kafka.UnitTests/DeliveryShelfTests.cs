@@ -56,6 +56,8 @@ public sealed class DeliveryShelfTests
         Assert.Equal(2, shelf.CountInUse());
     }
 
+    // Where a pointer has 32 bits (any build on win-x86) the ticket has no room for the turn: a reused spot gets the
+    // same ticket again, and the old ticket finds the new state.
     [Fact]
     public void AfterRemove_TheOldTicketFindsNothing_AlsoOnceItsSpotHoldsAnotherState()
     {
@@ -72,8 +74,17 @@ public sealed class DeliveryShelfTests
 
         // The free list hands the spot just removed out first: the same spot, a later turn.
         Assert.Equal(SpotOf(firstTicket), SpotOf(secondTicket));
-        Assert.NotEqual(firstTicket, secondTicket);
-        Assert.Null(shelf.Find(firstTicket));
+        if (IntPtr.Size == 8)
+        {
+            Assert.NotEqual(firstTicket, secondTicket);
+            Assert.Null(shelf.Find(firstTicket));
+        }
+        else
+        {
+            Assert.Equal(firstTicket, secondTicket);
+            Assert.Same(second, shelf.Find(firstTicket));
+        }
+
         Assert.Same(second, shelf.Find(secondTicket));
     }
 
@@ -204,7 +215,7 @@ public sealed class DeliveryShelfTests
             }
         }
 
-        RunTogether(Threads, t =>
+        void PutAndHandOver(int t)
         {
             ConcurrentQueue<(IntPtr, DeliveryState)> next = inboxes[(t + 1) % Threads];
             (IntPtr Ticket, DeliveryState State)[] window = new (IntPtr, DeliveryState)[Window];
@@ -244,8 +255,20 @@ public sealed class DeliveryShelfTests
             {
                 Check(window[slot].Ticket, window[slot].State);
             }
+        }
 
-            Interlocked.Increment(ref finishedPutting);
+        RunTogether(Threads, t =>
+        {
+            try
+            {
+                PutAndHandOver(t);
+            }
+            finally
+            {
+                // Counted on every path, so a thread that failed leaves no other spinning below.
+                Interlocked.Increment(ref finishedPutting);
+            }
+
             while (Volatile.Read(ref finishedPutting) < Threads || !inboxes[t].IsEmpty)
             {
                 DrainInbox(t);
@@ -255,6 +278,50 @@ public sealed class DeliveryShelfTests
 
         Assert.Equal(0, Interlocked.Read(ref wrong));
         Assert.Equal((long)Threads * PerThread, Interlocked.Read(ref removed));
+        Assert.Equal(0, shelf.CountInUse());
+    }
+
+    // The shelf holds all but sixteen spots of its one chunk while eight threads each put, find and remove a state a
+    // million times, so the few free spots keep coming back to the head of the free list while another thread is
+    // between its read of the head and its swap: without the head's version such a swap would succeed on a stale read
+    // and hand one spot to two states, which the holder's Find then sees.
+    [Fact]
+    public void ConcurrentPutAndRemove_OnAShortFreeList_NeverGiveASpotToTwoStates()
+    {
+        const int Threads = 8;
+        const int PerThread = 1_000_000;
+        const int Free = 16;
+        DeliveryShelf shelf = new DeliveryShelf();
+        IntPtr[] held = new IntPtr[ChunkSize - Free];
+        for (int i = 0; i < held.Length; i++)
+        {
+            held[i] = shelf.Put(NewState());
+        }
+
+        long wrong = 0;
+        RunTogether(Threads, t =>
+        {
+            DeliveryState state = NewState();
+            for (int i = 0; i < PerThread; i++)
+            {
+                IntPtr ticket = shelf.Put(state);
+                if (!ReferenceEquals(shelf.Find(ticket), state))
+                {
+                    Interlocked.Increment(ref wrong);
+                }
+
+                shelf.Remove(ticket);
+            }
+        });
+
+        Assert.Equal(0, Interlocked.Read(ref wrong));
+        Assert.Equal(held.Length, shelf.CountInUse());
+        Assert.Equal(1, shelf.ChunkCount);
+        foreach (IntPtr ticket in held)
+        {
+            shelf.Remove(ticket);
+        }
+
         Assert.Equal(0, shelf.CountInUse());
     }
 
@@ -272,7 +339,7 @@ public sealed class DeliveryShelfTests
             Assert.True(state.IsAlive, "the shelf did not keep its state alive");
         }
 
-        Assert.NotNull(shelf.Find(ticket));
+        Assert.True(Holds(shelf, ticket), "the shelf lost its state");
 
         shelf.Remove(ticket);
 
@@ -303,12 +370,21 @@ public sealed class DeliveryShelfTests
 
         RunTogether(Threads, t =>
         {
-            tickets[t] = new IntPtr[PerThread];
-            states[t] = new DeliveryState[PerThread];
-            for (int i = 0; i < PerThread; i++)
+            try
             {
-                states[t][i] = NewState();
-                tickets[t][i] = shelf.Put(states[t][i]);
+                tickets[t] = new IntPtr[PerThread];
+                states[t] = new DeliveryState[PerThread];
+                for (int i = 0; i < PerThread; i++)
+                {
+                    states[t][i] = NewState();
+                    tickets[t][i] = shelf.Put(states[t][i]);
+                }
+            }
+            catch
+            {
+                // Leaves the barrier, so the other threads do not wait for this one.
+                allPut.RemoveParticipant();
+                throw;
             }
 
             allPut.SignalAndWait();
@@ -376,16 +452,23 @@ public sealed class DeliveryShelfTests
         return (shelf.Put(state), new WeakReference(state));
     }
 
-    // Runs `body` on `count` threads released together, and rethrows the first exception one of them threw.
+    // Not inlined, so no frame of the calling test keeps the state it finds.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool Holds(DeliveryShelf shelf, IntPtr ticket) => shelf.Find(ticket) is not null;
+
+    // Runs `body` on `count` threads released together, and rethrows the first exception one of them threw as soon as
+    // it is thrown, without waiting for the others. The synchronization objects are not disposed: a thread left behind
+    // by a failure may still use them.
     private static void RunTogether(int count, Action<int> body)
     {
-        using Barrier start = new Barrier(count);
+        Barrier start = new Barrier(count);
+        CountdownEvent finished = new CountdownEvent(count);
+        ManualResetEventSlim failed = new ManualResetEventSlim();
         Exception? failure = null;
-        Thread[] threads = new Thread[count];
         for (int t = 0; t < count; t++)
         {
             int index = t;
-            threads[t] = new Thread(() =>
+            Thread thread = new Thread(() =>
             {
                 try
                 {
@@ -395,20 +478,24 @@ public sealed class DeliveryShelfTests
                 catch (Exception e)
                 {
                     Interlocked.CompareExchange(ref failure, e, null);
+                    failed.Set();
+                }
+                finally
+                {
+                    finished.Signal();
                 }
             })
             { IsBackground = true };
-            threads[t].Start();
+            thread.Start();
         }
 
-        foreach (Thread thread in threads)
+        int signalled = WaitHandle.WaitAny(new[] { finished.WaitHandle, failed.WaitHandle }, TimeSpan.FromMinutes(5));
+        Exception? thrown = Volatile.Read(ref failure);
+        if (thrown is not null)
         {
-            Assert.True(thread.Join(TimeSpan.FromMinutes(5)), "a shelf thread did not finish");
+            throw new InvalidOperationException("a shelf thread failed: " + thrown.Message, thrown);
         }
 
-        if (failure is not null)
-        {
-            throw new InvalidOperationException("a shelf thread failed", failure);
-        }
+        Assert.True(signalled != WaitHandle.WaitTimeout, "a shelf thread did not finish");
     }
 }
