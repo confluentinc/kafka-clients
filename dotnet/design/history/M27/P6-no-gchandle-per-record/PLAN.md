@@ -604,7 +604,10 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 ```
 
 - `DeliveryShelf.Shared` goes; a producer's shelf is made with it and reached from its `DeliveryReporter` (the
-  state's side) and the sync callback's `self` (the core's side). The mocks keep their per-record `GCHandle`.
+  state's side) and the sync callback's `self` (the core's side). The mocks keep their per-record `GCHandle`. Every
+  producer makes its shelf, a mock included: a mock never puts on it, but a pre-existing test
+  (`ProducerSyncDeliveryCallbackTests.Chain`) takes tickets through a mock's reporter. Only a real producer's shelf
+  has the `self` handle.
 - The `self` handle is freed where the sync callback handle is destroyed today (`NP:1508`, after the destroy), and on
   the constructor's failure path. Freed too early, a late callback would find no shelf; never freed, each shelf leaks.
   A test checks that a closed producer's shelf is collected, and that one collected without a close is too.
