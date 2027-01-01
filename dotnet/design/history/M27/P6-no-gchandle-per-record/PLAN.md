@@ -1,7 +1,8 @@
 # M27 Stage 6 — no GCHandle per record in the .NET producers
 
 Status: **agreed** 2026-12-31 (production change, .NET only). Actor and Critic number: N=143. Decisions (§12): D1 (a),
-D2 (a), as recommended.
+D2 (a), as recommended; 2027-01-01: the turn is kept, Critic 143's five findings are approved (test edits included),
+and D3 (a) adds the multi-threaded measurement and gate (§13.1).
 
 Branch `dev_prashah_m27_dotnet_perf`, on top of Stage 5 (tip `87a9d5426`). Line numbers are at `87a9d5426`.
 
@@ -337,8 +338,8 @@ internal sealed class DeliveryShelf
 }
 ```
 
-The 32-bit form exists because `net462` also runs as a 32-bit Windows process (`win-x86`,
-`NativeMethods.NetFramework.cs:86`), where a pointer has no room for the turn.
+The 32-bit form exists because the package ships `runtimes/win-x86/native`, so any 32-bit Windows process (`net462`,
+`net10.0` or another target) runs the binding, and there a pointer has no room for the turn.
 
 ### 7.2 `DeliveryState.cs`: four small edits
 
@@ -439,9 +440,11 @@ Each test makes its own `DeliveryShelf`, so tests running in parallel (`Assembly
 | 9 | `TicketOf` / `SpotOf` round trip in **both** forms (`wide` true and false): spots 0, 1, 16,383, 16,384, 2,000,000; turns 0, 1, `int.MaxValue`, -1, `int.MinValue` (the counter wraps); no ticket is 0 | the 64-bit and the 32-bit ticket (D1) on a 64-bit machine |
 
 Tests 5 and 8 run on **arm64** (the laptop; arm64 reorders memory more freely, so it is the stricter check) and on
-**x64** (CI's Linux x64, or an `linux/amd64` container locally). No CI run uses a 32-bit process (the release
-pipeline builds the `win-x86` library but runs no tests in it), so the 32-bit ticket is covered by test 9 and the
-free list by tests 5 and 8, which are the same code on both.
+**x64** (CI's Linux x64, or an `linux/amd64` container locally). The required CI job `verify-dotnet (Windows x86)`
+runs the whole unit suite in a 32-bit process (`.semaphore/semaphore.yml:830-832`, listed in `REQUIRED_CI_JOBS`), so
+test 2 asserts the turn check only where a pointer has 64 bits, and D1's behaviour where it has 32 (finding 143-1);
+test 9 checks both ticket forms on any machine. (An earlier draft of this plan said no CI job runs 32-bit; that was
+wrong.)
 
 ### 10.3 New broker tests, in `KafkaProducerBrokerTests.cs`
 
@@ -479,7 +482,7 @@ after another (`BrokerCollection`), which is what makes check 5's before/after c
 
 ## 12. Decisions for you
 
-**D1 — 32-bit Windows processes (`net462` on `win-x86`).**
+**D1 — 32-bit Windows processes (any target framework on `win-x86`).**
 (a) The same shelf, with a ticket that is the spot number only: a ticket that arrived after its spot was reused would
 not be caught there. The core calls once per record, and today's `GCHandle` is not checked either.
 (b) Keep the `GCHandle` on 32-bit: two code paths, both tested.
@@ -490,6 +493,12 @@ not be caught there. The core calls once per record, and today's `GCHandle` is n
 run as the headline. (b) Keep only if the cloud run shows a gain.
 **Recommendation: (a).** It removes work and changes no behaviour; one cloud run is ±3%.
 
+**D3 — multi-threaded use (asked by the owner, 2027-01-01).** A producer is used from many threads, and an
+application may run several producers; `GCHandle` gives each thread its own handle cache, while the shelf has one free
+list for the whole process. (a) Measure it (§13.1) and require that no multi-threaded case is worse than with the
+`GCHandle`; if one is, stop and bring options (one shelf per producer, or several free lists) before continuing.
+**Agreed: (a).**
+
 ## 13. How it is measured
 
 - **Before:** Stage 5 at `87a9d5426`. **After:** this stage's tip. Built with `cargo xtask perf-cloud build --group
@@ -499,7 +508,26 @@ run as the headline. (b) Keep only if the cloud run shows a gain.
   (`scratchpad m27/run_shelf.sh`).
 - **Local msg/s, no regression:** sync and async, 1 KiB and 100 B, before and after, 3 passes in alternating order
   (24 runs, about 75 min), with Stage 5's set-aside rules (P5 PLAN §14).
+- **GC counters:** one run per Rust arm with dotnet-counters attached for 30 s of the measured window, as Stage 5 did
+  (`…/scratchpad/m27/run_one_counters.sh`): sync and async, 1 KiB and 100 B, before and after (8 runs). Reported: GC
+  pause %, GCs per second by generation, bytes allocated per record.
 - **Cloud:** one run of `run-perf-tests-cloud`, 1 KiB unbounded, the four .NET arms, at the tip.
+
+### 13.1 Multi-threaded and multi-producer (D3)
+
+The perf harness sends from one thread on one producer, so two scratch programs (in the scratchpad, not the repo)
+cover the rest:
+
+1. **Contention benchmark** (shelf against `GCHandle`, no broker). Pairs of threads: one thread makes tickets
+   (`Put` / `GCHandle.Alloc`) and hands them to its partner, which reads and frees them (`Find` + `Remove` /
+   `FromIntPtr` + `Free`), as a sending thread and the core's I/O thread do. 1, 2, 4, 8 and 16 pairs, all on the one
+   shared shelf; each cell 5 runs of 10 s. Reported: tickets per second in total and ns per ticket.
+2. **End-to-end** (before = Stage 5, after = this stage; local brokers, keyed 1 KiB, RF1, 30 s warmup + 60 s): one
+   producer sent to from 1, 2, 4 and 8 threads, and 2 and 4 producers with one sending thread each, every record with
+   a callback. 2 passes, order alternating. Reported: total msg/s, client CPU and CPU per record, p50 / p99 latency.
+
+**Gate (D3):** in every cell of both, "after" is not worse than "before" (`GCHandle`) beyond the spread of its own
+runs. Otherwise the stage stops for a decision.
 - **Report:** the per-record CPU before and after; msg/s, p50 and p99 per cell; the cloud table next to Stage 5's.
 
 ## 14. Files that change
@@ -534,3 +562,5 @@ test; 4. the rule texts.
   compare in Find and one static field read per call, and are not measured.
 - The diagram in §5 writes `DeliveryShelf.Put` for short; the code calls `DeliveryShelf.Shared.Put`.
 - The cloud gain of the shelf alone is an expectation (§9); only shelf plus option A was run in the cloud, once.
+- How the one shared free list behaves with many threads and several producers (§13.1) was not measured for the
+  plan; the prototype A/B used one sending thread.
