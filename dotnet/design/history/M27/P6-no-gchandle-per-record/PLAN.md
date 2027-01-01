@@ -42,7 +42,7 @@ The shelf alone was not run in the cloud. Locally it is 6 of the 7 points, so th
 | state | The `DeliveryState` object of one record: its user callback (if any) and its future. |
 | ticket | A number the record carries through the core (`ProducerRecord__set_opaque`). The core never reads it; it hands it back with the record (`RecordMetadata__opaque`). |
 | `GCHandle` | A .NET runtime object that (1) stops the GC from collecting an object and (2) turns it into a number. |
-| shelf | The new class `DeliveryShelf`: an array of states. A ticket names a spot on it. The producers share one instance (`DeliveryShelf.Shared`); a test makes its own. |
+| shelf | The new class `DeliveryShelf`: an array of states. A ticket names a spot on it. Each producer has its own (D4, §16.3); a test makes its own. |
 | I/O thread | The Rust core's thread that talks to the brokers. It calls .NET once per record, for the delivery callback. |
 | CAS | `Interlocked.CompareExchange`: "set this field to B, but only if it still holds A", in one step no other thread can split. |
 
@@ -135,8 +135,10 @@ The shelf in a picture:
 **Why it is fast:** Put and Remove are each one CAS on one shared number (the front of the free list). Nothing is
 sorted, and the runtime is not involved.
 
-**Why the GC cannot lose the state:** the producers' shelf is held by a `static readonly` field
-(`DeliveryShelf.Shared`), so everything on it is reachable, exactly as a `GCHandle` keeps its object reachable. Remove clears the spot, so once its record is done, the state can be collected.
+**Why the GC cannot lose the state:** a producer's shelf is held by the producer (its `DeliveryReporter`) and, for the
+core's side, by the sync callback's `self` `GCHandle` until the producer's destroy (§16.3), so everything on it is
+reachable, exactly as a `GCHandle` keeps its object reachable. (The first form, one shelf for the process held by a
+`static readonly` field, was replaced by D4.) Remove clears the spot, so once its record is done, the state can be collected.
 
 **Why a "turn":** a spot is reused once it is free. If a ticket ever arrived after its spot had been reused (it must
 not; see §6.3), Find sees a different turn and returns nothing, instead of handing over another record's state. Today a
@@ -233,6 +235,9 @@ The free-list version protects the shelf on every platform (it lives in a 64-bit
 needs a 64-bit pointer.
 
 ## 7. Code
+
+§7 shows the first form, one shelf for the process (`DeliveryShelf.Shared`); D4 (§16.3) replaced it with one shelf
+per producer, reached through the reporter and the sync callback's `self`.
 
 ### 7.1 New file `Internal/DeliveryShelf.cs`
 
@@ -622,7 +627,7 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 - The −6% comes from the scratch prototype (`DeliverySlots`, static, spot number only, a fixed limit of 4.2 million
   spots), not from this code. The turn check, the unlimited growth and the shared instance are new: they add one
   compare in Find and one static field read per call, and are not measured.
-- The diagram in §5 writes `DeliveryShelf.Put` for short; the code calls `DeliveryShelf.Shared.Put`.
+- The diagram in §5 writes `DeliveryShelf.Put` for short; the code calls the producer's shelf (`_reporter.Shelf.Put`).
 - The cloud gain of the shelf alone is an expectation (§9); only shelf plus option A was run in the cloud, once.
 - How the one shared free list behaves with many threads and several producers (§13.1) was not measured for the
   plan; the prototype A/B used one sending thread.
