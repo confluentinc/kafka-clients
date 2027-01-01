@@ -249,7 +249,8 @@ public sealed class KafkaProducerBrokerTests
 
     // A close with no flush before it, while every record still waits in its batch: a linger longer than the test and
     // a batch larger than the burst keep the records from being sent until the close drains them, so their callbacks
-    // run during the close. Each must run once, and each record's future must be done when Close returns.
+    // run during the close. Each must run once, and each record's future must be done when Close returns, and
+    // successful: a record the close failed instead of sending would be lost.
     [SkippableTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -286,6 +287,7 @@ public sealed class KafkaProducerBrokerTests
             for (int i = 0; i < InFlightRecords; i++)
             {
                 Assert.True(futures[i].IsDone(), $"record {i}'s future is not done after the close");
+                Assert.False(futures[i].IsCompletedExceptionally(), $"the close failed record {i} instead of sending it");
             }
         }
         else
@@ -312,6 +314,7 @@ public sealed class KafkaProducerBrokerTests
             for (int i = 0; i < InFlightRecords; i++)
             {
                 Assert.True(futures[i].IsDone(), $"record {i}'s future is not done after the close");
+                Assert.False(futures[i].IsCompletedExceptionally(), $"the close failed record {i} instead of sending it");
             }
         }
 
