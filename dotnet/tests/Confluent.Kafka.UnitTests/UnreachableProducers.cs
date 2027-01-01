@@ -80,12 +80,9 @@ internal static class UnreachableProducers
         return log;
     }
 
-    /// <summary>
-    /// Waits until a synchronous <c>Send</c> on another thread, the producer's only call, holds the producer's in-use
-    /// count, which it takes just before the native call, or has ended. A started thread is not enough: a close refuses
-    /// a send that does not hold the count yet, instead of waking it. The caller still gives the send a moment to reach
-    /// its wait in the core, which nothing here can see.
-    /// </summary>
+    // Waits until a synchronous Send on another thread, the producer's only call, holds the producer's in-use count or
+    // has ended. Before that, a close refuses the send instead of waking it. The caller must still allow time for the
+    // send to reach its wait in the core, which is not visible here.
     internal static void WaitUntilSendEntered(object producer, Task send)
     {
         NativeProducer native = NativeOf(producer);

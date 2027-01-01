@@ -154,17 +154,17 @@ public sealed class PublicProducerControlOperationsTests
     {
         const int maxBlockMs = 60000;
         string topic = Topic("dispose-partitions-for");
-        KafkaException failed;
+        Task<IReadOnlyList<PartitionInfo>> partitions;
         DestroyLog destroys;
         int closingThread;
         if (flavor == SyncFlavor)
         {
             KafkaProducer<byte[], byte[]> producer = Sync(maxBlockMs);
             destroys = WatchDestroy(producer);
-            BlockingCall partitions = BlockingCall.StartGet(() => producer.PartitionsFor(topic));
-            partitions.AssertBlocked();
+            BlockingCall call = BlockingCall.StartGet(() => producer.PartitionsFor(topic));
+            call.AssertBlocked();
             await Task.Delay(Settle);
-            partitions.AssertBlocked();
+            call.AssertBlocked();
 
             closingThread = await TestTimeout.Run(
                 () => Task.Factory.StartNew(
@@ -177,21 +177,22 @@ public sealed class PublicProducerControlOperationsTests
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default),
                 Deadline);
-            failed = Assert.IsType<KafkaException>(partitions.Join());
+            partitions = Task.FromException<IReadOnlyList<PartitionInfo>>(
+                Assert.IsAssignableFrom<Exception>(call.Join()));
         }
         else
         {
             AsyncKafkaProducer<byte[], byte[]> producer = await Async(maxBlockMs);
             destroys = WatchDestroy(producer);
-            Task<IReadOnlyList<PartitionInfo>> partitions = producer.PartitionsFor(topic);
+            partitions = producer.PartitionsFor(topic);
             await Task.Delay(Settle);
             Assert.False(partitions.IsCompleted, "PartitionsFor did not wait for metadata");
 
             await TestTimeout.Run(() => producer.DisposeAsync().AsTask(), Deadline);
             closingThread = -1;
-            failed = await Assert.ThrowsAsync<KafkaException>(() => TestTimeout.Run(() => partitions, Deadline));
         }
 
+        KafkaException failed = await Assert.ThrowsAsync<KafkaException>(() => TestTimeout.Run(() => partitions, Deadline));
         Assert.Equal("Requested metadata update after close", failed.Message);
 
         (int destroyThread, string? destroyThreadName) = Assert.Single(destroys.Destroys());
