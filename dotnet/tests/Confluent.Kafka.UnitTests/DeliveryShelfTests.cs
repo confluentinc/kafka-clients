@@ -483,7 +483,8 @@ public sealed class DeliveryShelfTests
     }
 
     // Not inlined, so nothing but the native handle's teardown refers to the producer once it returns. An unreachable
-    // broker makes the record wait for metadata until max.block.ms, then the core refuses it inside the send, so its
+    // broker makes the record wait for metadata until max.block.ms, then the core refuses it: inside the send on
+    // KafkaProducer, on a task of the producer's before the first stage completes on AsyncKafkaProducer. Either way its
     // state has been on the shelf and left it before the producer is dropped.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference ShelfOfAProducerThenDrop(bool asynchronous, bool close)
