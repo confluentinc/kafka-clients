@@ -39,7 +39,7 @@ For each commit, check:
 - Verify error handling: Java exceptions should map to `Result` returns with appropriate `KafkaError` codes
 - Check that `panic` is not used in public API unless truly unrecoverable
 
-### 2. Translation Rules Compliance (from CLAUDE.md)
+### 2. Translation Rules Compliance (from rust/CLAUDE.md)
 - Naming conventions: camelCase → snake_case, packages → modules
 - Non-blocking IO with Tokio where applicable
 - Concurrency: callbacks → await patterns, CompletableFuture → task::spawn

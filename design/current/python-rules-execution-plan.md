@@ -1,7 +1,7 @@
 # Python client — execution plan for the decided rules
 
 Date: 2026-10-06. Branch `dev_python-interface-on-master`, worktree `/home/prathi/work/ecfk-py-master`.
-Java source: `kafka/` (Apache Kafka 4.3.1). Rules: `CLAUDE.md`, section **Python Binding Conventions**
+Java source: `kafka/` (Apache Kafka 4.3.1). Rules: `python/CLAUDE.md`, section **Python Binding Conventions**
 (round 1 below, already committed when an Actor reads this).
 
 This file is the briefing for the Actor agents and the record the Critic reviews against. The rules

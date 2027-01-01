@@ -1,3 +1,22 @@
+---
+paths:
+  - "rust/src/producer/**"
+  - "rust/tests/producer/**"
+  - "rust/src/ffi/producer/**"
+  - "python/confluent_kafka/producer/**"
+  - "python/test/**/*producer*"
+  - "python/test/**/*transaction*"
+  - "c/tests/*producer*"
+  - "rust/src/common/requests/**"
+  - "rust/tests/integration/*producer*"
+  - "rust/tests/integration/*transaction*"
+  - "rust/src/common/network/**"
+  - "rust/generator/src/lib.rs"
+  - "dotnet/src/Confluent.Kafka/Producer/**"
+  - "javascript/src/producer/**"
+  - "python/_confluentkafka.c"
+---
+
 # Producer transaction translation rules
 
 This file consolidates design decisions specific to translating the Kafka

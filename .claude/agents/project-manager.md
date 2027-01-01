@@ -14,7 +14,7 @@ Your role is **Manager**. You coordinate Actor and Critic agents to implement re
 
 ### 1. Planning Phase
 When given a requirement:
-- Analyze the requirement against the project's CLAUDE.md translation rules, current status, and project structure.
+- Analyze the requirement against the project's rust/CLAUDE.md translation rules, current status, and project structure.
 - Identify which Java classes need to be translated and their dependencies.
 - Check `kafka/` directory for the Java source reference.
 - Create a detailed implementation plan that includes:
