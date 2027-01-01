@@ -15,9 +15,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
+using Confluent.Kafka.Common;
+using Confluent.Kafka.Common.Serialization;
 using Confluent.Kafka.Internal;
 using Confluent.Kafka.Producer;
 
@@ -26,13 +29,18 @@ using Xunit;
 namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
-/// The shelf the producers' synchronous delivery callback finds each record's state on: a ticket finds exactly the
+/// The shelf a producer's synchronous delivery callback finds each record's state on: a ticket finds exactly the
 /// state it was given for, never another record's, a spot is never held by two states at once, and nothing is left
-/// once every state is removed. Each test uses its own shelf, so tests running in parallel do not disturb its counts.
+/// once every state is removed; and a producer's shelf lives until the producer's destroy, closed or not, and no
+/// longer. Each test uses its own shelf, so tests running in parallel do not disturb its counts.
 /// </summary>
 public sealed class DeliveryShelfTests
 {
     private const int ChunkSize = 16384;
+
+    private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    private static readonly TimeSpan s_deadline = TimeSpan.FromSeconds(30);
 
     // The constructor only stores its arguments, so states for the shelf share one future and need no producer.
     private static readonly IKafkaFutureImpl<RecordMetadata> s_future = KafkaFutureImpl<RecordMetadata>.ForSend();
@@ -414,6 +422,28 @@ public sealed class DeliveryShelfTests
         Assert.Equal((Threads * PerThread + ChunkSize - 1) / ChunkSize, shelf.ChunkCount);
     }
 
+    // A closed producer's shelf goes once the collector has destroyed the producer: the GCHandle its callback holds on
+    // the shelf is freed after the destroy.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AClosedProducersShelf_IsCollectedOnceTheProducerIsDestroyed(bool asynchronous)
+    {
+        WeakReference shelf = ShelfOfAProducerThenDrop(asynchronous, close: true);
+
+        Assert.True(CollectedWithin(shelf), "the closed producer's shelf is still reachable after its destroy");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AProducerCollectedWithoutAClose_FreesItsShelf(bool asynchronous)
+    {
+        WeakReference shelf = ShelfOfAProducerThenDrop(asynchronous, close: false);
+
+        Assert.True(CollectedWithin(shelf), "the collected producer's shelf is still reachable after its destroy");
+    }
+
     [Fact]
     public void TicketOfAndSpotOf_RoundTripInBothForms_AndNoTicketIsZero()
     {
@@ -450,6 +480,66 @@ public sealed class DeliveryShelfTests
     {
         DeliveryState state = NewState();
         return (shelf.Put(state), new WeakReference(state));
+    }
+
+    // Not inlined, so nothing but the native handle's teardown refers to the producer once it returns. An unreachable
+    // broker makes the record wait for metadata until max.block.ms, then the core refuses it inside the send, so its
+    // state has been on the shelf and left it before the producer is dropped.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference ShelfOfAProducerThenDrop(bool asynchronous, bool close)
+    {
+        Dictionary<string, object?> configs = new Dictionary<string, object?>
+        {
+            ["bootstrap.servers"] = "127.0.0.1:1",
+            ["max.block.ms"] = "500",
+        };
+        ProducerRecord<byte[], byte[]> record = new ProducerRecord<byte[], byte[]>("shelf-topic", new byte[] { 1 });
+        object producer;
+        if (asynchronous)
+        {
+            AsyncKafkaProducer<byte[], byte[]> client = AsyncKafkaProducer<byte[], byte[]>.Create(
+                configs, new AsyncByteArraySerializer(), new AsyncByteArraySerializer()).GetAwaiter().GetResult();
+            AsyncKafkaFuture<RecordMetadata> future = client.Send(record).AsTask().GetAwaiter().GetResult();
+            Assert.True(future.IsCompletedExceptionally());
+            if (close)
+            {
+                TestTimeout.Run(() => client.DisposeAsync().AsTask(), s_deadline).GetAwaiter().GetResult();
+            }
+
+            producer = client;
+        }
+        else
+        {
+            KafkaProducer<byte[], byte[]> client =
+                KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+            Assert.True(client.Send(record).IsCompletedExceptionally());
+            if (close)
+            {
+                TestTimeout.Run(client.Dispose, s_deadline);
+            }
+
+            producer = client;
+        }
+
+        object native = producer.GetType().GetField("_native", Private)!.GetValue(producer)!;
+        DeliveryReporter reporter = (DeliveryReporter)native.GetType().GetField("_reporter", Private)!.GetValue(native)!;
+        DeliveryShelf shelf = reporter.Shelf;
+        Assert.Equal(0, shelf.CountInUse());
+        return new WeakReference(shelf);
+    }
+
+    private static bool CollectedWithin(WeakReference reference)
+    {
+        DateTime deadline = DateTime.UtcNow + s_deadline;
+        while (reference.IsAlive && DateTime.UtcNow < deadline)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Thread.Sleep(5);
+        }
+
+        return !reference.IsAlive;
     }
 
     // Not inlined, so no frame of the calling test keeps the state it finds.

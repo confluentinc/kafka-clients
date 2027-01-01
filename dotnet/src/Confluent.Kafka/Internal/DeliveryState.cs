@@ -28,8 +28,9 @@ namespace Confluent.Kafka.Internal;
 /// makes it the <c>self</c> of its own queued <c>kafka_producer_Callback_t</c>, whose <c>on_completion</c> copies the
 /// outcome and hands the state to the producer's delivery chain, which runs the callback, completes the future and
 /// reports to the producer. A producer's send passes the producer's one synchronous callback instead, the record
-/// carrying the state's ticket on the <see cref="DeliveryShelf"/> as its opaque (<see cref="Ticket"/>): the core calls
-/// it where the record completes, and the callback runs there, or in the chain when an async callback is in progress.
+/// carrying the state's ticket on the producer's <see cref="DeliveryShelf"/> as its opaque (<see cref="Ticket"/>), the
+/// callback's <c>self</c> being a GCHandle over that shelf: the core calls it where the record completes, and the
+/// callback runs there, or in the chain when an async callback is in progress.
 /// Until then the state holds the producer's handle, from the root its <see cref="GCHandle"/> or the shelf is, so that
 /// a producer nothing else refers to is not destroyed, which would drop the callback, before it fired.
 /// </summary>
@@ -128,26 +129,42 @@ internal class DeliveryState
     // Whether this thread runs a synchronous callback of the producer whose chain is `reporter`.
     internal static bool InSyncCallbackOf(DeliveryReporter reporter) => ReferenceEquals(s_inSyncCallbackOf, reporter);
 
-    // The producer's one synchronous callback handle, which every record sent with it shares.
-    internal static IntPtr NewSyncCallback()
+    // The producer's one synchronous callback handle, which every record sent with it shares. Its self is a GCHandle
+    // over the producer's shelf, returned in `self` for DestroySyncCallback to free.
+    internal static IntPtr NewSyncCallback(DeliveryShelf shelf, out IntPtr self)
     {
-        IntPtr outErr = IntPtr.Zero;
-        IntPtr callback = NativeMethods.CallbackNewSync(IntPtr.Zero, s_onSyncCompletion, ref outErr);
-        KafkaException.ThrowIfFfiFailed(ref outErr);
-        return callback;
+        self = GCHandle.ToIntPtr(GCHandle.Alloc(shelf));
+        try
+        {
+            IntPtr outErr = IntPtr.Zero;
+            IntPtr callback = NativeMethods.CallbackNewSync(self, s_onSyncCompletion, ref outErr);
+            KafkaException.ThrowIfFfiFailed(ref outErr);
+            return callback;
+        }
+        catch
+        {
+            GCHandle.FromIntPtr(self).Free();
+            self = IntPtr.Zero;
+            throw;
+        }
     }
 
-    // Records still in flight keep the function and their own opaque, so the handle may go before they complete.
-    internal static void DestroySyncCallback(IntPtr callback)
+    // Records still in flight keep the function and their own opaque, so the handle may go before they complete; the
+    // GCHandle over the shelf, `self`, is freed only once no callback can come any more: after the producer's destroy
+    // returned, or when the producer was never built.
+    internal static void DestroySyncCallback(IntPtr callback, IntPtr self)
     {
-        if (callback == IntPtr.Zero)
+        if (callback != IntPtr.Zero)
         {
-            return;
+            IntPtr outErr = IntPtr.Zero;
+            NativeMethods.CallbackDestroy(callback, ref outErr);
+            FreeError(outErr);
         }
 
-        IntPtr outErr = IntPtr.Zero;
-        NativeMethods.CallbackDestroy(callback, ref outErr);
-        FreeError(outErr);
+        if (self != IntPtr.Zero)
+        {
+            GCHandle.FromIntPtr(self).Free();
+        }
     }
 
     // Marks `state` as the one this thread sends until Unsending, nested in the sends it was already in.
@@ -227,7 +244,7 @@ internal class DeliveryState
     internal IntPtr Ticket()
     {
         _viaSyncHandle = true;
-        return DeliveryShelf.Shared.Put(this);
+        return _reporter.Shelf.Put(this);
     }
 
     internal void HoldProducer(SafeProducerHandle producer) => _producer = producer;
@@ -308,7 +325,7 @@ internal class DeliveryState
             {
                 if (_viaSyncHandle)
                 {
-                    DeliveryShelf.Shared.Remove(ticket);
+                    _reporter.Shelf.Remove(ticket);
                 }
                 else
                 {
@@ -384,7 +401,7 @@ internal class DeliveryState
             FreeError(readErr);
             if (ticket != IntPtr.Zero)
             {
-                DeliveryState? state = DeliveryShelf.Shared.Find(ticket);
+                DeliveryState? state = (GCHandle.FromIntPtr(self).Target as DeliveryShelf)?.Find(ticket);
                 if (state is null)
                 {
                     // Never expected: the core calls once per record, and the state stays on the shelf until then.

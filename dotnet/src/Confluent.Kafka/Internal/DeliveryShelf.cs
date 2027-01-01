@@ -18,17 +18,15 @@ using System.Threading;
 namespace Confluent.Kafka.Internal;
 
 /// <summary>
-/// The states of the records in flight through the producer's synchronous callback, each on a numbered spot. A record
-/// carries its ticket (the spot and the spot's turn) as its opaque, and the callback finds the state again by it. A
-/// static instance roots each state until Remove, as a GCHandle would; spots live in chunks that never move, so a
-/// reader never sees one change place. Put and Remove are lock-free; only growing takes a lock, which holds no other
-/// lock and calls no user or native code.
+/// The states of the records in flight through one producer's synchronous callback, each on a numbered spot. A record
+/// carries its ticket (the spot and the spot's turn) as its opaque, and the callback finds the state again by it. Each
+/// producer makes its shelf; a real producer's callback has as its <c>self</c> a GCHandle over the shelf until the
+/// producer's destroy has returned, so the shelf roots each state until Remove, as a GCHandle per record would. Spots
+/// live in chunks that never move, so a reader never sees one change place. Put and Remove are lock-free; only growing
+/// takes a lock, which holds no other lock and calls no user or native code.
 /// </summary>
 internal sealed class DeliveryShelf
 {
-    /// <summary>The producers' shelf; a test makes its own, so it can count what is left.</summary>
-    internal static readonly DeliveryShelf Shared = new DeliveryShelf();
-
     private const int ChunkBits = 14;                    // 16,384 spots per chunk
     private const int ChunkSize = 1 << ChunkBits;
     private const int ChunkMask = ChunkSize - 1;

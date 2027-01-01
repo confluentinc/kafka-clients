@@ -38,6 +38,7 @@ internal sealed class DeliveryReporter
 {
     private readonly WeakReference<SafeProducerHandle> _producer;
     private readonly CompletionThread _completion;
+    private readonly DeliveryShelf _shelf;
     private readonly HashSet<DeliveryState> _kept = new HashSet<DeliveryState>();
     private readonly object _chainGate = new object();
     private readonly Queue<DeliveryState> _waiting = new Queue<DeliveryState>();
@@ -61,11 +62,16 @@ internal sealed class DeliveryReporter
     // wrong answer.
     private string? _topicWithoutSurrogate;
 
-    internal DeliveryReporter(SafeProducerHandle producer, CompletionThread completion)
+    internal DeliveryReporter(SafeProducerHandle producer, CompletionThread completion, DeliveryShelf shelf)
     {
         _producer = new WeakReference<SafeProducerHandle>(producer);
         _completion = completion;
+        _shelf = shelf;
     }
+
+    // The shelf the producer's synchronous callback finds its records' states on. A mock has one too, which its sends
+    // never use: they keep their own queued callback.
+    internal DeliveryShelf Shelf => _shelf;
 
     internal bool InAsyncCallback => _inAsyncCallback.Value;
 

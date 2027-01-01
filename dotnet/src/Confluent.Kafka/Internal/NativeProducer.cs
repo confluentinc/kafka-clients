@@ -79,6 +79,9 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
     // The one synchronous delivery callback every send of a producer shares; zero for a mock, whose sends keep their
     // own queued callback.
     private readonly IntPtr _syncCallback;
+
+    // The sync callback's self, a GCHandle over the producer's shelf, freed with the callback after the destroy.
+    private readonly IntPtr _syncCallbackSelf;
     private readonly CompletionThread _completion;
     private readonly DeliveryReporter _reporter;
     private readonly long _maxBlockMs;
@@ -102,7 +105,12 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _serdes = serdes;
 
         // Before the completion thread, which a failure here would leave running.
-        _syncCallback = handle is SafeMockProducerHandle ? IntPtr.Zero : DeliveryState.NewSyncCallback();
+        DeliveryShelf shelf = new DeliveryShelf();
+        if (handle is not SafeMockProducerHandle)
+        {
+            _syncCallback = DeliveryState.NewSyncCallback(shelf, out _syncCallbackSelf);
+        }
+
         try
         {
             _completion = new CompletionThread(
@@ -110,11 +118,11 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         }
         catch
         {
-            DeliveryState.DestroySyncCallback(_syncCallback);
+            DeliveryState.DestroySyncCallback(_syncCallback, _syncCallbackSelf);
             throw;
         }
 
-        _reporter = new DeliveryReporter(handle, _completion);
+        _reporter = new DeliveryReporter(handle, _completion, shelf);
         handle.ReleaseAfterDestroy(AfterDestroy);
     }
 
@@ -1505,7 +1513,7 @@ internal sealed partial class NativeProducer : IDisposable, IAsyncDisposable
         _completion.ReleaseNotifyOpaque();
         _reporter.BeginDestroy();
         _reporter.ReleaseKept();
-        DeliveryState.DestroySyncCallback(_syncCallback);
+        DeliveryState.DestroySyncCallback(_syncCallback, _syncCallbackSelf);
     }
 
     // The serializers the producer was given are disposed once the producer is closed, on the thread that closed,
