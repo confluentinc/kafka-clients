@@ -42,7 +42,8 @@ namespace Confluent.Kafka.IntegrationTests;
 /// serializer's memory gives: an array slice, native memory freed once the record is taken, and an empty key or value
 /// kept apart from a null one; and, for many records sent from several threads at once, each record's callback run once,
 /// with its own record's metadata, in send order per partition, every record consumed once, and no record's state left
-/// behind once the producer is closed.
+/// behind once the producer is closed; and a producer closed while its records are still in flight running every
+/// record's callback once and completing every record's future.
 /// </summary>
 [Collection(BrokerCollection.Name)]
 public sealed class KafkaProducerBrokerTests
@@ -51,6 +52,7 @@ public sealed class KafkaProducerBrokerTests
     private const int SendingThreads = 4;
     private const int RecordsPerThread = 25_000;
     private const int ManyPartitions = 12;
+    private const int InFlightRecords = 1000;
 
     private static readonly TimeSpan s_get = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_partitionWait = TimeSpan.FromSeconds(60);
@@ -243,6 +245,81 @@ public sealed class KafkaProducerBrokerTests
         log.AssertEachCallbackRanOnceInSendOrder();
         log.AssertConsumedOnceWhereTheCallbacksSaid(ConsumeAll(topic, SendingThreads * RecordsPerThread));
         Assert.Equal(0, CountInUse(shelf));
+    }
+
+    // A close with no flush before it, while every record still waits in its batch: a linger longer than the test and
+    // a batch larger than the burst keep the records from being sent until the close drains them, so their callbacks
+    // run during the close. Each must run once, and each record's future must be done when Close returns.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Close_WithRecordsInFlight_RunsEveryCallbackOnce_AndCompletesEveryFuture(bool asynchronous)
+    {
+        string topic = await TopicAsync();
+        Dictionary<string, object?> configs = Configs();
+        configs["linger.ms"] = "60000";
+        configs["batch.size"] = "1048576";
+        int[] calls = new int[InFlightRecords];
+        int callbacksAtClose;
+
+        if (asynchronous)
+        {
+            AsyncKafkaFuture<RecordMetadata>[] futures = new AsyncKafkaFuture<RecordMetadata>[InFlightRecords];
+            AsyncKafkaProducer<byte[], byte[]> producer =
+                await AsyncKafkaProducer<byte[], byte[]>.Create(configs, new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
+            try
+            {
+                for (int i = 0; i < InFlightRecords; i++)
+                {
+                    futures[i] = await producer.Send(Record(topic, 0, "in-flight-" + i), new CountingCallback(calls, i));
+                }
+
+                callbacksAtClose = CallbacksRun(calls);
+                await producer.Close();
+            }
+            finally
+            {
+                await producer.DisposeAsync();
+            }
+
+            AssertInFlightAtClose(callbacksAtClose);
+            for (int i = 0; i < InFlightRecords; i++)
+            {
+                Assert.True(futures[i].IsDone(), $"record {i}'s future is not done after the close");
+            }
+        }
+        else
+        {
+            KafkaFuture<RecordMetadata>[] futures = new KafkaFuture<RecordMetadata>[InFlightRecords];
+            KafkaProducer<byte[], byte[]> producer =
+                KafkaProducer<byte[], byte[]>.Create(configs, Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+            try
+            {
+                for (int i = 0; i < InFlightRecords; i++)
+                {
+                    futures[i] = producer.Send(Record(topic, 0, "in-flight-" + i), new CountingCallback(calls, i));
+                }
+
+                callbacksAtClose = CallbacksRun(calls);
+                producer.Close();
+            }
+            finally
+            {
+                producer.Dispose();
+            }
+
+            AssertInFlightAtClose(callbacksAtClose);
+            for (int i = 0; i < InFlightRecords; i++)
+            {
+                Assert.True(futures[i].IsDone(), $"record {i}'s future is not done after the close");
+            }
+        }
+
+        for (int i = 0; i < InFlightRecords; i++)
+        {
+            int ran = Volatile.Read(ref calls[i]);
+            Assert.True(ran == 1, $"record {i}'s callback ran {ran} times");
+        }
     }
 
     [SkippableFact]
@@ -589,6 +666,26 @@ public sealed class KafkaProducerBrokerTests
         return new WeakReference(producer);
     }
 
+    private static int CallbacksRun(int[] calls)
+    {
+        int ran = 0;
+        for (int i = 0; i < calls.Length; i++)
+        {
+            ran += Volatile.Read(ref calls[i]) > 0 ? 1 : 0;
+        }
+
+        return ran;
+    }
+
+    // The test proves nothing unless records were still waiting for their callbacks when the close began.
+    private void AssertInFlightAtClose(int callbacksAtClose)
+    {
+        _output.WriteLine($"callbacks run when the close began: {callbacksAtClose} of {InFlightRecords}");
+        Assert.True(
+            callbacksAtClose < InFlightRecords,
+            $"all {InFlightRecords} callbacks had run before the close began, so no record was in flight at the close");
+    }
+
     // The producer's delivery shelf, which holds the states of its records in flight through its synchronous callback;
     // read through reflection, as the shelf is internal to the library.
     private static object ShelfOf(object producer)
@@ -848,6 +945,21 @@ public sealed class KafkaProducerBrokerTests
                 Assert.True(seen[index] == 1, $"record {index / RecordsPerThread}:{index % RecordsPerThread} was consumed {seen[index]} times");
             }
         }
+    }
+
+    /// <summary>Counts the calls of its own record's callback.</summary>
+    private sealed class CountingCallback : ICallback
+    {
+        private readonly int[] _calls;
+        private readonly int _index;
+
+        internal CountingCallback(int[] calls, int index)
+        {
+            _calls = calls;
+            _index = index;
+        }
+
+        public void OnCompletion(RecordMetadata metadata, Exception? exception) => Interlocked.Increment(ref _calls[_index]);
     }
 
     /// <summary>Logs its own record's callback.</summary>
