@@ -79,6 +79,7 @@ from confluent_kafka.producer import (
 from confluent_kafka.common.kafka_future import _KafkaFutureImpl
 from confluent_kafka.producer._base import NO_GROUP_METADATA_HANDLE_MESSAGE, raise_if_error
 from confluent_kafka.producer._record_future import AsyncRecordFuture, RecordFuture
+from confluent_kafka.producer._send import in_any_callback, in_callback
 
 from .producer_futures import (
     assert_send_throws,
@@ -4221,6 +4222,374 @@ async def test_the_first_async_send_after_a_queued_one_runs_the_pump(
         # The first send after the suspension pumped on entry.
         assert order[-2:] == ["pump", "send"]
         assert p._fast_path_sends == 1  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+async def test_the_sends_other_tasks_make_during_the_fast_path_yield_count_too(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The 1001st send restarts the count and yields; a send another task makes
+    # meanwhile counts, and so does the yielding one once it is taken.
+    order: list[str] = []
+    monkeypatch.setattr(_lib, "Producer_send_cb", _taking_at_once(order))
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        every = AsyncKafkaProducer._FAST_PATH_YIELD_EVERY  # noqa: SLF001
+        for _ in range(every):
+            await p.send(record=RECORD)
+        yielding = asyncio.ensure_future(p.send(record=RECORD))
+        other = asyncio.ensure_future(p.send(record=RECORD))
+        await asyncio.gather(yielding, other)
+        assert order == ["send"] * (every + 2)
+        assert p._fast_path_sends == 2  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+async def test_an_async_record_that_completes_before_send_tracks_it_is_not_kept(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # send() tracks a record taken at once without awaiting anything; one
+    # already completed by then (only a fake C send completes inside the call)
+    # is untracked at once, as _track does.
+    monkeypatch.setattr(_lib, "Producer_send_cb", _taking_at_once([]))
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        future = await p.send(record=RECORD)
+        assert future.is_done()
+        assert not p._futures  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+# ---------------------------------------------------------------------------
+# The pump completes a delivered record in one call (_AsyncRecord.__call__)
+# when it runs on the record's own loop with no completion buffered or
+# awaited before it: the callback, then the future, over a TopicPartition the
+# pump run shares per partition. Anything else takes the general path, which
+# a record of a loop that has closed drops. The pump's run, and every
+# completion of a record future, is inside the producer's callback scope.
+# ---------------------------------------------------------------------------
+
+class _PumpedSends:
+    """Fake the C send and the C pump: every record is taken at once and its
+    delivery queued, as the core queues delivery callbacks for the pump, and
+    each run of the pump (``Producer__execute_callbacks``) delivers the
+    queued ones in order, as the C extension does, before the real drain. A
+    delivery returning ``True`` reports later; one raising is noted in
+    ``raised``, where the core would log it. ``metadata(i)`` is the i-th
+    record's (callback id 0: the faked send registered no report with the
+    core). A pump run inside another delivers nothing more."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.queued: list[tuple[Any, tuple[Any, ...]]] = []
+        self.metadata: Callable[[int], tuple[Any, ...]] = lambda i: _METADATA
+        self.sent = 0
+        self.raised: list[BaseException] = []
+        self.runs = 0
+        self._depth = 0
+        real = _lib.Producer__execute_callbacks
+
+        def producer_send_cb(c_producer: int, native: object, cb: Any, resolve: Any) -> int:
+            self.queued.append((cb, self.metadata(self.sent)))
+            self.sent += 1
+            resolve(0)
+            return 0
+
+        def execute_callbacks(c_producer: int) -> Any:
+            self.runs += 1
+            if self._depth:
+                return 0
+            self._depth += 1
+            try:
+                queued, self.queued = self.queued, []
+                for cb, metadata in queued:
+                    try:
+                        cb(metadata, 0, 0)
+                    except Exception as exc:  # noqa: BLE001 - what the core logs
+                        self.raised.append(exc)
+                return real(c_producer)
+            finally:
+                self._depth -= 1
+
+        monkeypatch.setattr(_lib, "Producer_send_cb", producer_send_cb)
+        monkeypatch.setattr(_lib, "Producer__execute_callbacks", execute_callbacks)
+
+
+async def test_the_pump_completes_its_records_over_one_topic_partition_per_partition(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    pumped = _PumpedSends(monkeypatch)
+    pumped.metadata = lambda i: ("t", i % 2, 100 + i, 1000 + i, 1, 2)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        seen: list[RecordMetadata] = []
+
+        def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                     **kwargs: Any) -> None:
+            assert exception is None
+            seen.append(metadata)
+
+        futures = [await p.send(record=RECORD, callback=callback) for _ in range(4)]
+        assert len(pumped.queued) == 4 and seen == []  # queued for the pump
+        assert all(f in p._futures for f in futures)  # noqa: SLF001
+        p._pump()  # noqa: SLF001 - on the bound loop
+        assert [md.offset() for md in seen] == [100, 101, 102, 103]
+        assert [await f.get() for f in futures] == seen
+        assert not p._futures  # noqa: SLF001
+        assert pumped.raised == []
+        # RecordMetadata._from_ffi's metadata, every slot of it.
+        for i, md in enumerate(seen):
+            built = RecordMetadata._from_ffi(  # noqa: SLF001
+                topic="t", partition=i % 2, offset=100 + i, timestamp=1000 + i,
+                serialized_key_size=1, serialized_value_size=2)
+            assert [getattr(md, s) for s in RecordMetadata.__slots__] == [
+                getattr(built, s) for s in RecordMetadata.__slots__]
+            assert str(md) == f"t-{i % 2}@{100 + i}"
+        tps = [md._topic_partition for md in seen]  # noqa: SLF001
+        assert tps[0] is tps[2] and tps[1] is tps[3] and tps[0] is not tps[1]
+        # Shared within the run only: the next run shares nothing with it.
+        assert p._pump_loop is None and p._pump_partitions == {}  # noqa: SLF001
+        later = await p.send(record=RECORD, callback=callback)
+        p._pump()  # noqa: SLF001
+        tp = (await later.get())._topic_partition  # noqa: SLF001 - record 4: partition 0
+        assert tp == tps[0] and tp is not tps[0]
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+async def test_a_raising_or_async_callback_on_the_pump_still_completes_its_future_after_it(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The core logs a raising callback, which fails nothing; an async def one
+    # is awaited first, the completions behind it waiting for it, in order.
+    pumped = _PumpedSends(monkeypatch)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        order: list[str] = []
+        release = asyncio.Event()
+        boom = ValueError("boom")
+
+        def raising(*, metadata: RecordMetadata, exception: Exception | None,
+                    **kwargs: Any) -> None:
+            order.append("raising")
+            raise boom
+
+        async def awaited(*, metadata: RecordMetadata, exception: Exception | None,
+                          **kwargs: Any) -> None:
+            order.append("async start")
+            await release.wait()
+            order.append("async end")
+
+        def plain(*, metadata: RecordMetadata, exception: Exception | None,
+                  **kwargs: Any) -> None:
+            order.append("plain")
+
+        futures = [await p.send(record=RECORD, callback=cb)
+                   for cb in (raising, awaited, plain, plain)]
+        for i, future in enumerate(futures):
+            future.when_complete(action=lambda md, e, i=i: order.append(f"done {i}"))
+        p._pump()  # noqa: SLF001
+        assert pumped.raised == [boom]
+        assert order == ["raising", "done 0"]
+        await asyncio.sleep(0)  # the async def callback's task starts
+        assert order == ["raising", "done 0", "async start"]
+        assert not futures[1].is_done() and not futures[2].is_done()
+        release.set()
+        await _until(lambda: all(f.is_done() for f in futures))
+        assert order == ["raising", "done 0", "async start", "async end", "done 1",
+                         "plain", "done 2", "plain", "done 3"]
+        assert not p._futures  # noqa: SLF001
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_the_records_of_a_closed_loop_are_dropped_by_a_close_on_another_loop(
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str) -> None:
+    # A loop ends with records in flight (asyncio.run without a flush), and
+    # close() runs on a new loop, which it moves the producer to
+    # (LoopBinding.bind_for_close) and pumps on. The completions it delivers
+    # there belong to the closed loop: dropped with the warning, the callback
+    # not called, the future not completed, as for any record whose loop has
+    # closed, never run on the closing loop.
+    caplog.set_level(logging.WARNING, logger="confluent_kafka.producer")
+    pumped = _PumpedSends(monkeypatch)
+    calls: list[str] = []
+
+    async def body() -> None:
+        calls.append("ran")
+
+    def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                 **kwargs: Any) -> Any:
+        calls.append("called")
+        return body() if kind == "async" else None
+
+    p: AsyncKafkaProducer[bytes, bytes] = AsyncKafkaProducer(configs=UNREACHABLE)
+    futures: list[AsyncKafkaFuture[RecordMetadata]] = []
+
+    async def burst() -> None:
+        for _ in range(10):
+            futures.append(await p.send(record=RECORD, callback=callback))
+
+    asyncio.run(burst())
+    assert len(pumped.queued) == 10
+    asyncio.run(p.close(timeout=0))
+    assert pumped.queued == [] and pumped.raised == []
+    assert calls == []
+    assert not any(f.is_done() for f in futures)
+    assert not p._futures  # noqa: SLF001
+    topic, partition = _METADATA[0], _METADATA[1]
+    assert _dropped(caplog) == [
+        f"The completion of a record sent to topic-partition '{topic}-{partition}' was "
+        "dropped: its event loop had closed, so its callback did not run and its future "
+        "does not complete"] * 10
+
+
+async def test_the_dependants_of_an_async_record_future_run_in_the_producers_callback_scope(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # As on the sync producer's completion thread, the user code that completes
+    # a record -- its callback, then the then_apply functions and when_complete
+    # actions of its future -- counts as inside the producer's callback (a sync
+    # KafkaProducer.send() there takes the blocking C send): in the pump, and
+    # for a completion buffered behind an async def callback. An async def
+    # callback's own body runs in its task, outside.
+    pumped = _PumpedSends(monkeypatch)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        seen: list[tuple[str, bool, bool]] = []
+
+        def probe(name: str) -> None:
+            seen.append((name, in_callback(p), in_any_callback()))
+
+        def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                     **kwargs: Any) -> None:
+            probe("callback")
+
+        async def awaited(*, metadata: RecordMetadata, exception: Exception | None,
+                          **kwargs: Any) -> None:
+            probe("async body")
+            await asyncio.sleep(0)
+            probe("async body resumed")
+
+        def watch(future: AsyncKafkaFuture[RecordMetadata], tag: str) -> None:
+            future.then_apply(function=lambda md: probe(f"then_apply {tag}"))
+            future.when_complete(action=lambda md, e: probe(f"when_complete {tag}"))
+
+        watch(await p.send(record=RECORD, callback=callback), "inline")
+        watch(await p.send(record=RECORD, callback=awaited), "async")
+        last = await p.send(record=RECORD, callback=callback)
+        watch(last, "buffered")
+        p._pump()  # noqa: SLF001
+        await last.get()
+        await _until(lambda: len(seen) == 10)
+        assert seen == [
+            ("callback", True, True), ("then_apply inline", True, True),
+            ("when_complete inline", True, True),
+            ("async body", False, False), ("async body resumed", False, False),
+            ("then_apply async", True, True), ("when_complete async", True, True),
+            ("callback", True, True), ("then_apply buffered", True, True),
+            ("when_complete buffered", True, True)]
+        assert not in_any_callback()
+    finally:
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+async def test_a_sync_send_from_an_async_record_futures_action_takes_the_blocking_c_send(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # What the callback scope changes for a caller: a KafkaProducer.send()
+    # made from a when_complete action of an async record's future hands its
+    # record over on the loop's thread through the blocking C send (see the
+    # Producer module docstring), as from the record's callback.
+    pumped = _PumpedSends(monkeypatch)
+    blocking: list[int] = []
+    real_send = _lib.Producer_send
+
+    def producer_send(c_producer: int, native: object, cb: Any) -> Any:
+        blocking.append(c_producer)
+        return real_send(c_producer, native, cb)
+
+    monkeypatch.setattr(_lib, "Producer_send", producer_send)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    sync = KafkaProducer(configs=UNREACHABLE)
+    try:
+        sent: list[KafkaFuture[RecordMetadata]] = []
+        future = await p.send(record=RECORD)
+        future.when_complete(action=lambda md, e: sent.append(sync.send(record=RECORD)))
+        p._pump()  # noqa: SLF001
+        assert blocking == [sync._c_producer] and pumped.sent == 1  # noqa: SLF001
+        assert len(sent) == 1
+        await asyncio.get_running_loop().run_in_executor(
+            None, assert_send_throws, sent[0], KafkaTimeoutError, 30)
+    finally:
+        monkeypatch.undo()
+        sync.close(timeout=0)
+        await p.close(timeout=0)
+
+
+@pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="Python 3.12+")
+async def test_an_eagerly_started_async_callback_runs_outside_the_callback_scope(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # With an eager task factory the callback's task starts inside the pump.
+    pumped = _PumpedSends(monkeypatch)
+    loop = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        seen: list[tuple[str, bool]] = []
+
+        async def awaited(*, metadata: RecordMetadata, exception: Exception | None,
+                          **kwargs: Any) -> None:
+            seen.append(("async body", in_any_callback()))
+            await asyncio.sleep(0)
+
+        def callback(*, metadata: RecordMetadata, exception: Exception | None,
+                     **kwargs: Any) -> None:
+            seen.append(("callback", in_any_callback()))
+
+        await p.send(record=RECORD, callback=awaited)
+        last = await p.send(record=RECORD, callback=callback)
+        p._pump()  # noqa: SLF001
+        assert seen == [("async body", False)]  # started inside the pump
+        await last.get()
+        assert seen == [("async body", False), ("callback", True)]
+        assert pumped.raised == []
+    finally:
+        loop.set_task_factory(None)
+        monkeypatch.undo()
+        await p.close(timeout=0)
+
+
+async def test_a_pump_run_inside_another_restores_the_outer_runs_state(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # A callback's own send() pumps on entry (_drain_lock is reentrant): the
+    # outer run then goes on with its loop, its TopicPartitions and its scope.
+    pumped = _PumpedSends(monkeypatch)
+    p = AsyncKafkaProducer(configs=UNREACHABLE)
+    try:
+        loop = asyncio.get_running_loop()
+        inner: list[Any] = []
+
+        def nesting(*, metadata: RecordMetadata, exception: Exception | None,
+                    **kwargs: Any) -> None:
+            partitions = p._pump_partitions  # noqa: SLF001
+            p._pump()  # noqa: SLF001
+            inner.append((p._pump_loop is loop, p._pump_partitions is partitions,  # noqa: SLF001
+                          in_callback(p)))
+
+        first = await p.send(record=RECORD, callback=nesting)
+        second = await p.send(record=RECORD)
+        p._pump()  # noqa: SLF001
+        assert inner == [(True, True, True)]
+        # The first send's entry pump, this one and the nested one, which
+        # delivered nothing more.
+        assert pumped.runs == 3
+        md1, md2 = await first.get(), await second.get()
+        assert md1._topic_partition is md2._topic_partition  # noqa: SLF001
+        assert p._pump_loop is None and not in_any_callback()  # noqa: SLF001
     finally:
         monkeypatch.undo()
         await p.close(timeout=0)

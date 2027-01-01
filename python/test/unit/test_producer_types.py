@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from typing import Any
 
 import pytest
 
@@ -161,6 +162,39 @@ def test_record_metadata_surface() -> None:
     assert str(metadata) == "foo-2@7"
     with pytest.raises(TypeError):
         RecordMetadata(tp, 0, 0, 0, 0, 0)  # type: ignore[call-arg]
+
+
+def test_record_metadata_reads_its_partition_through_a_patched_or_overriding_getter(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # topic() and partition() read a plain TopicPartition's fields while its
+    # class has its own getters; Java calls topicPartition.topic(), so a getter
+    # patched on the class, a subclass's override and None are honoured.
+    def metadata_of(tp: Any) -> RecordMetadata:
+        return RecordMetadata(topic_partition=tp, base_offset=7, batch_index=0, timestamp=-1,
+                              serialized_key_size=-1, serialized_value_size=-1)
+
+    plain = metadata_of(TopicPartition(topic="foo", partition=2))
+    assert (plain.topic(), plain.partition()) == ("foo", 2)
+    monkeypatch.setattr(TopicPartition, "topic", lambda self: "patched")
+    monkeypatch.setattr(TopicPartition, "partition", lambda self: 9)
+    assert (plain.topic(), plain.partition()) == ("patched", 9)
+    monkeypatch.undo()
+    assert (plain.topic(), plain.partition()) == ("foo", 2)
+
+    class Renamed(TopicPartition):
+        def topic(self) -> str:
+            return "renamed"
+
+        def partition(self) -> int:
+            return 5
+
+    renamed = metadata_of(Renamed(topic="foo", partition=2))
+    assert (renamed.topic(), renamed.partition()) == ("renamed", 5)
+    unset = metadata_of(None)
+    for getter in (unset.topic, unset.partition):
+        with pytest.raises(TypeError) as err:
+            getter()
+        assert str(err.value) == "topic_partition must not be None"
 
 
 # --------------------------------------------------------------------------- #
