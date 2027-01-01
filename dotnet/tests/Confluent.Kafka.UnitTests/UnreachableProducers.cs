@@ -80,9 +80,9 @@ internal static class UnreachableProducers
         return log;
     }
 
-    // Waits until a synchronous Send on another thread, the producer's only call, holds the producer's in-use count or
-    // has ended. Before that, a close refuses the send instead of waking it. The caller must still allow time for the
-    // send to reach its wait in the core, which is not visible here.
+    // Waits until a synchronous Send, the producer's only call, is counted in use or has ended: a close before the
+    // count refuses the send instead of waking it. The caller must still allow time for the send to reach its wait in
+    // the core, which .NET cannot see.
     internal static void WaitUntilSendEntered(object producer, Task send)
     {
         NativeProducer native = NativeOf(producer);
@@ -91,7 +91,7 @@ internal static class UnreachableProducers
         FieldInfo count = uses.GetType().GetField("_count", BindingFlags.NonPublic | BindingFlags.Instance)!;
         Assert.True(
             SpinWait.SpinUntil(() => send.IsCompleted || (int)count.GetValue(uses)! > 0, Deadline),
-            $"The send neither took the in-use count nor ended within {Deadline}.");
+            $"The send was neither counted in use nor ended within {Deadline}.");
     }
 
     private static NativeProducer NativeOf(object producer) =>
