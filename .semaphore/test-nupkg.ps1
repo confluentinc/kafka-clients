@@ -38,8 +38,11 @@
 # the native library both come from it. Some of them read the Java sources of the kafka submodule,
 # which must be checked out.
 #
+# arm64 needs an arm64 machine, and runs no .NET Framework test: the package supports .NET Framework
+# in x64 and x86 processes only.
+#
 # Usage, from the repository root:
-#   .\.semaphore\test-nupkg.ps1 -Platform x64|x86 -PackageDir <dir> -Header <abi-header> [-ChecksumFile <file>]
+#   .\.semaphore\test-nupkg.ps1 -Platform x64|x86|arm64 -PackageDir <dir> -Header <abi-header> [-ChecksumFile <file>]
 #       Tests the package in <dir>, which must hold Confluent.Kafka.<version>.nupkg and nothing
 #       else. <abi-header> is the confluent_kafka_bindings.h of the platform's native library, for
 #       the unit tests' ABI conformance test. With <file>, writes `<sha256>  <package>` to it once
@@ -47,7 +50,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('x64', 'x86')]
+    [ValidateSet('x64', 'x86', 'arm64')]
     [string] $Platform,
     [Parameter(Mandatory = $true)]
     [string] $PackageDir,
@@ -59,12 +62,16 @@ param(
 . (Join-Path $PSScriptRoot 'windows-tools.ps1')
 
 $rid = $WindowsRids[$Platform]
-$bits = @{ x64 = '64'; x86 = '32' }[$Platform]
+$bits = @{ x64 = '64'; x86 = '32'; arm64 = '64' }[$Platform]
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # The smoke program's frameworks; net8.0 rolls forward to .NET 10 (PackageSmoke.csproj).
 $smokeTfms = 'net462', 'net10.0', 'net8.0'
 # The unit tests' frameworks against the package.
 $unitTfms = 'net462', 'net10.0'
+if ($Platform -eq 'arm64') {
+    $smokeTfms = @($smokeTfms | Where-Object { $_ -ne 'net462' })
+    $unitTfms = @($unitTfms | Where-Object { $_ -ne 'net462' })
+}
 
 $listing = @(Get-ChildItem -Force $PackageDir)
 if ($listing.Count -ne 1 -or $listing[0].Name -notmatch '^Confluent\.Kafka\.(.+)\.nupkg$') {
@@ -136,6 +143,10 @@ function Invoke-Smoke {
     if (-not ($output | Where-Object { $_ -match "^Confluent\.Kafka .* $bits-bit process" })) {
         throw "the smoke program did not run in a $bits-bit process"
     }
+    # Windows on arm64 also runs x64 processes, which are 64-bit too.
+    if ($Platform -eq 'arm64' -and -not ($output | Where-Object { $_ -match "\b$rid\b" })) {
+        throw "the smoke program did not run in a $rid process"
+    }
     if ($Native) {
         $loaded = @($output | Where-Object { $_ -match '^OK: loaded (.+) of the application$' } | ForEach-Object { $Matches[1] })
         if ($loaded.Count -ne 1 -or $loaded[0] -ne $Native) {
@@ -196,42 +207,44 @@ foreach ($tfm in $smokeTfms) {
     }
 }
 
-# .NET Framework, AnyCPU: a 64-bit process on x64, a 32-bit one with Prefer32Bit on x86. Built in
-# a copy of its own, so it shares no obj folder with the build above.
-$anyCpu = @()
-if ($Platform -eq 'x86') {
-    $anyCpu = @('-p:PlatformTarget=AnyCPU', '-p:Prefer32Bit=true')
-}
-Write-Output "== smoke test, net462, AnyCPU$(if ($anyCpu.Count) { ' with Prefer32Bit' }), $Platform"
-$smokeAnyCpu = Join-Path $work 'smoke-anycpu'
-New-Item -ItemType Directory -Path $smokeAnyCpu | Out-Null
-Copy-Item (Join-Path $smoke '*') $smokeAnyCpu -Include 'PackageSmoke.csproj', 'Program.cs', 'Directory.Build.props', 'nuget.config'
-Push-Location $smokeAnyCpu
-try {
-    Invoke-Retry { Invoke-Native $dotnet (@('restore', '--configfile', 'nuget.config', "-p:ConfluentKafkaVersion=$version") + $anyCpu) }
-    Invoke-Native $dotnet (@('build', '--no-restore', '-c', 'Release', '-f', 'net462', "-p:ConfluentKafkaVersion=$version") + $anyCpu)
-} finally {
-    Pop-Location
-}
-$exe = @(Get-ChildItem -Recurse -Path (Join-Path $smokeAnyCpu 'bin\Release\net462') -Filter PackageSmoke.exe)
-if ($exe.Count -ne 1) {
-    throw "found $($exe.Count) AnyCPU PackageSmoke.exe, not 1"
-}
-foreach ($windowsRid in $WindowsRids.Values) {
-    if (-not (Test-Path (Join-Path $exe[0].DirectoryName "runtimes\$windowsRid\native\confluent_kafka.dll"))) {
-        throw "the AnyCPU net462 smoke program has no runtimes\$windowsRid\native\confluent_kafka.dll: the package's build targets did not copy it"
+if ($Platform -ne 'arm64') {
+    # .NET Framework, AnyCPU: a 64-bit process on x64, a 32-bit one with Prefer32Bit on x86. Built in
+    # a copy of its own, so it shares no obj folder with the build above.
+    $anyCpu = @()
+    if ($Platform -eq 'x86') {
+        $anyCpu = @('-p:PlatformTarget=AnyCPU', '-p:Prefer32Bit=true')
     }
+    Write-Output "== smoke test, net462, AnyCPU$(if ($anyCpu.Count) { ' with Prefer32Bit' }), $Platform"
+    $smokeAnyCpu = Join-Path $work 'smoke-anycpu'
+    New-Item -ItemType Directory -Path $smokeAnyCpu | Out-Null
+    Copy-Item (Join-Path $smoke '*') $smokeAnyCpu -Include 'PackageSmoke.csproj', 'Program.cs', 'Directory.Build.props', 'nuget.config'
+    Push-Location $smokeAnyCpu
+    try {
+        Invoke-Retry { Invoke-Native $dotnet (@('restore', '--configfile', 'nuget.config', "-p:ConfluentKafkaVersion=$version") + $anyCpu) }
+        Invoke-Native $dotnet (@('build', '--no-restore', '-c', 'Release', '-f', 'net462', "-p:ConfluentKafkaVersion=$version") + $anyCpu)
+    } finally {
+        Pop-Location
+    }
+    $exe = @(Get-ChildItem -Recurse -Path (Join-Path $smokeAnyCpu 'bin\Release\net462') -Filter PackageSmoke.exe)
+    if ($exe.Count -ne 1) {
+        throw "found $($exe.Count) AnyCPU PackageSmoke.exe, not 1"
+    }
+    foreach ($windowsRid in $WindowsFrameworkRids) {
+        if (-not (Test-Path (Join-Path $exe[0].DirectoryName "runtimes\$windowsRid\native\confluent_kafka.dll"))) {
+            throw "the AnyCPU net462 smoke program has no runtimes\$windowsRid\native\confluent_kafka.dll: the package's build targets did not copy it"
+        }
+    }
+    # The layout above: on x64 a library of the wrong platform beside the program, so that the run below
+    # reproduces the reported failure; on x86 none.
+    $adjacent = Test-Path (Join-Path $exe[0].DirectoryName 'confluent_kafka.dll')
+    if ($Platform -eq 'x64' -and -not $adjacent) {
+        throw "the AnyCPU net462 smoke program has no confluent_kafka.dll beside it: the SDK no longer gives an AnyCPU application the win-x86 RID, so this run no longer reproduces a 64-bit process beside the win-x86 library"
+    }
+    if ($Platform -eq 'x86' -and $adjacent) {
+        throw "the AnyCPU net462 smoke program built with Prefer32Bit has a confluent_kafka.dll beside it, which the expected load below does not account for"
+    }
+    Invoke-Smoke $exe[0].FullName @($version) "runtimes\$rid\native\confluent_kafka.dll"
 }
-# The layout above: on x64 a library of the wrong platform beside the program, so that the run below
-# reproduces the reported failure; on x86 none.
-$adjacent = Test-Path (Join-Path $exe[0].DirectoryName 'confluent_kafka.dll')
-if ($Platform -eq 'x64' -and -not $adjacent) {
-    throw "the AnyCPU net462 smoke program has no confluent_kafka.dll beside it: the SDK no longer gives an AnyCPU application the win-x86 RID, so this run no longer reproduces a 64-bit process beside the win-x86 library"
-}
-if ($Platform -eq 'x86' -and $adjacent) {
-    throw "the AnyCPU net462 smoke program built with Prefer32Bit has a confluent_kafka.dll beside it, which the expected load below does not account for"
-}
-Invoke-Smoke $exe[0].FullName @($version) "runtimes\$rid\native\confluent_kafka.dll"
 
 Write-Output "== self-contained publish for $rid"
 $publish = Join-Path $work 'publish'
@@ -277,7 +290,7 @@ Invoke-Native $dotnet (@('build', '--no-restore', $project) + $unitProperties)
 # build targets copy both Windows libraries, and without them every net462 test would fail with
 # DllNotFoundException.
 $framework = Join-Path $unit 'tests\Confluent.Kafka.UnitTests\bin\Release\net462'
-foreach ($windowsRid in $WindowsRids.Values) {
+foreach ($windowsRid in $WindowsFrameworkRids) {
     if (-not (Test-Path (Join-Path $framework "runtimes\$windowsRid\native\confluent_kafka.dll"))) {
         throw "the net462 unit tests' output has no runtimes\$windowsRid\native\confluent_kafka.dll: the package's build targets did not copy it"
     }
