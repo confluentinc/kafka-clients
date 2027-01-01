@@ -17,12 +17,16 @@ agent:
   machine:
     type: s1-prod-ubuntu24-04-amd64-2
 
+execution_time_limit:
+  hours: 2
+
 global_job_config:
   env_vars:
     - name: NPM_CONFIG_REGISTRY
       value: https://registry.npmjs.org/
   prologue:
     commands:
+      - checkout
       - . .semaphore/job-start.sh
       - ./.semaphore/dependencies.sh
       - sem-version node 22

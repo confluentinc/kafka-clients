@@ -19,6 +19,9 @@ agent:
   machine:
     type: s1-prod-ubuntu24-04-amd64-2
 
+execution_time_limit:
+  hours: 9
+
 blocks:
   - name: "Soak (Linux amd64)"
     dependencies: []
@@ -33,6 +36,7 @@ blocks:
           value: https://registry.npmjs.org/
       prologue:
         commands:
+          - checkout
           - . .semaphore/job-start.sh
           - ./.semaphore/dependencies.sh
           # The Kafka test server the soak runs against needs a JDK.
