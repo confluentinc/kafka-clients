@@ -167,8 +167,8 @@ public sealed class KafkaProducerBrokerTests
     // Four threads send 25,000 records each over twelve partitions, a callback on every record, the value naming the
     // thread and the record's place in its sends. Each callback must run once with its own record's partition and
     // offset, the callbacks of one thread's records to one partition in send order, at rising offsets; a consumer
-    // must then find every record once, at the offset its callback was given; and once the producer is closed no state
-    // of its records may be left on the delivery shelf.
+    // must then find every record once, at the offset its callback was given; and once the producer is closed its own
+    // delivery shelf must hold no state.
     [SkippableTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -177,13 +177,14 @@ public sealed class KafkaProducerBrokerTests
         await _broker.EnsureStartedAsync(_output);
         string topic = "dotnet-producer-" + Guid.NewGuid().ToString("N").Substring(0, 12);
         await _broker.CreateTopicAsync(topic, partitions: ManyPartitions);
-        int statesBefore = DeliveryShelfCount();
         DeliveryLog log = new DeliveryLog();
+        object shelf;
 
         if (asynchronous)
         {
             await using AsyncKafkaProducer<byte[], byte[]> producer =
                 await AsyncKafkaProducer<byte[], byte[]>.Create(Configs(), new AsyncByteArraySerializer(), new AsyncByteArraySerializer());
+            shelf = ShelfOf(producer);
             Task[] senders = new Task[SendingThreads];
             for (int t = 0; t < SendingThreads; t++)
             {
@@ -211,6 +212,7 @@ public sealed class KafkaProducerBrokerTests
         {
             using KafkaProducer<byte[], byte[]> producer =
                 KafkaProducer<byte[], byte[]>.Create(Configs(), Serdes.ByteArray().Serializer(), Serdes.ByteArray().Serializer());
+            shelf = ShelfOf(producer);
             Task[] senders = new Task[SendingThreads];
             for (int t = 0; t < SendingThreads; t++)
             {
@@ -240,9 +242,7 @@ public sealed class KafkaProducerBrokerTests
 
         log.AssertEachCallbackRanOnceInSendOrder();
         log.AssertConsumedOnceWhereTheCallbacksSaid(ConsumeAll(topic, SendingThreads * RecordsPerThread));
-        Assert.True(
-            DeliveryShelfCount() <= statesBefore,
-            "the closed producer left states of its records on the delivery shelf");
+        Assert.Equal(0, CountInUse(shelf));
     }
 
     [SkippableFact]
@@ -589,14 +589,17 @@ public sealed class KafkaProducerBrokerTests
         return new WeakReference(producer);
     }
 
-    // The states of the records in flight through the producers' synchronous callback; read through reflection, as the
-    // shelf is internal to the library.
-    private static int DeliveryShelfCount()
+    // The producer's delivery shelf, which holds the states of its records in flight through its synchronous callback;
+    // read through reflection, as the shelf is internal to the library.
+    private static object ShelfOf(object producer)
     {
-        Type shelf = typeof(KafkaProducer<,>).Assembly.GetType("Confluent.Kafka.Internal.DeliveryShelf", throwOnError: true)!;
-        object shared = shelf.GetField("Shared", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        return (int)shelf.GetMethod("CountInUse", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(shared, null)!;
+        object native = producer.GetType().GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(producer)!;
+        object reporter = native.GetType().GetField("_reporter", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(native)!;
+        return reporter.GetType().GetProperty("Shelf", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(reporter)!;
     }
+
+    private static int CountInUse(object shelf) =>
+        (int)shelf.GetType().GetMethod("CountInUse", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(shelf, null)!;
 
     private static ProducerRecord<byte[], byte[]> ManyRecord(string topic, int thread, int seq) =>
         new ProducerRecord<byte[], byte[]>(
