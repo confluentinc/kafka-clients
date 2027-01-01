@@ -56,6 +56,7 @@ public sealed class PublicProducerControlOperationsTests
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default);
+            WaitUntilSendEntered(producer, send);
             await Task.Delay(Settle);
             Assert.False(send.IsCompleted, "the send did not wait for metadata");
 
@@ -107,6 +108,7 @@ public sealed class PublicProducerControlOperationsTests
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default);
+            WaitUntilSendEntered(producer, send);
             await Task.Delay(Settle);
             Assert.False(send.IsCompleted, "the send did not wait for metadata");
 
@@ -152,20 +154,17 @@ public sealed class PublicProducerControlOperationsTests
     {
         const int maxBlockMs = 60000;
         string topic = Topic("dispose-partitions-for");
-        Task<IReadOnlyList<PartitionInfo>> partitions;
+        KafkaException failed;
         DestroyLog destroys;
         int closingThread;
         if (flavor == SyncFlavor)
         {
             KafkaProducer<byte[], byte[]> producer = Sync(maxBlockMs);
             destroys = WatchDestroy(producer);
-            partitions = Task.Factory.StartNew(
-                () => producer.PartitionsFor(topic),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+            BlockingCall partitions = BlockingCall.StartGet(() => producer.PartitionsFor(topic));
+            partitions.AssertBlocked();
             await Task.Delay(Settle);
-            Assert.False(partitions.IsCompleted, "PartitionsFor did not wait for metadata");
+            partitions.AssertBlocked();
 
             closingThread = await TestTimeout.Run(
                 () => Task.Factory.StartNew(
@@ -178,20 +177,21 @@ public sealed class PublicProducerControlOperationsTests
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default),
                 Deadline);
+            failed = Assert.IsType<KafkaException>(partitions.Join());
         }
         else
         {
             AsyncKafkaProducer<byte[], byte[]> producer = await Async(maxBlockMs);
             destroys = WatchDestroy(producer);
-            partitions = producer.PartitionsFor(topic);
+            Task<IReadOnlyList<PartitionInfo>> partitions = producer.PartitionsFor(topic);
             await Task.Delay(Settle);
             Assert.False(partitions.IsCompleted, "PartitionsFor did not wait for metadata");
 
             await TestTimeout.Run(() => producer.DisposeAsync().AsTask(), Deadline);
             closingThread = -1;
+            failed = await Assert.ThrowsAsync<KafkaException>(() => TestTimeout.Run(() => partitions, Deadline));
         }
 
-        KafkaException failed = await Assert.ThrowsAsync<KafkaException>(() => TestTimeout.Run(() => partitions, Deadline));
         Assert.Equal("Requested metadata update after close", failed.Message);
 
         (int destroyThread, string? destroyThreadName) = Assert.Single(destroys.Destroys());
