@@ -73,7 +73,7 @@ DllNames) — the machinery §0.2 says **not** to port.
 | `T **` out-param / array | `ref IntPtr` set to `IntPtr.Zero` / `IntPtr[]` | e.g. `out_err`; `get_all` arrays. |
 | `kafka_Bytes_t` (`const uint8_t *data`, `int32_t len`) | `[StructLayout(LayoutKind.Sequential)] struct` (`KafkaBytes`) | Fixed-width ⇒ identical layout. A record (`ProducerRecord_t`) and its builder are opaque `*_t *` handles, not mirrored (§A2). |
 | `void (*cb)(...)` / `void *` | Cdecl delegate, kept alive (§A6/§B6) / `IntPtr` (`GCHandle`) | |
-| generic `void *` slot the core never reads | `IntPtr` carrying an integer id that the binding resolves | Never dereferenced, on either side; needs no `GCHandle`. First use: the mock consumers' key and value (ledger 627). Second: the producer's record ticket, a spot on `DeliveryShelf` (M27/P6, §A6). |
+| generic `void *` slot the core never reads | `IntPtr` carrying an integer id that the binding resolves | Never dereferenced, on either side; needs no `GCHandle`. First use: the mock consumers' key and value (ledger 627). Second: the producer's record ticket, a spot on that producer's `DeliveryShelf`, which its sync callback's `self_` (a `GCHandle`) reaches (M27/P6, §A6). |
 
 **Rule:**
 
@@ -944,10 +944,11 @@ it returns the failed future (CLAUDE.md §3, as Java's `doSend`). The mocks reth
   - **The `_cb` completions:** the async `Send`'s handover `cb`, `flush_cb`, `close_cb` /
     `close_with_timeout_cb`, the transaction `_cb`s, `partitions_for_cb`. Each fires once with the
     `opaque` the binding passed. No registration handle.
-  - **The producer's synchronous `Callback_t`** (M27/P3): `Callback_new_err(NULL, on_completion)`
-    once per real producer, passed to every `send_with_callback` / `send_with_callback_cb`, which
-    do not consume it. Each record carries its state's shelf ticket (`DeliveryShelf`: spot and
-    turn), an integer id the core never reads (§0.1), as its opaque
+  - **The producer's synchronous `Callback_t`** (M27/P3): `Callback_new_err(self_, on_completion)`
+    once per real producer, `self_` a `GCHandle` over the producer's `DeliveryShelf` (M27/P6),
+    passed to every `send_with_callback` / `send_with_callback_cb`, which do not consume it. Each
+    record carries its state's ticket on that shelf (spot and turn), an integer id the core never
+    reads (§0.1), as its opaque
     (`ProducerRecord__set_opaque_err`), read back from the metadata with
     `RecordMetadata__opaque_err` (BH:57905-57913). `on_completion(self_, metadata, error,
     out_err)` is called once per record, with no `callback_id` and no report (BH:4205-4239). A
@@ -983,9 +984,10 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     Rust is UB.
   - The `opaque` / `self_` is a `GCHandle` over the per-call state (`ToIntPtr`, recovered with
     `FromIntPtr`); a mock's per-record `self_` stays one. A real producer's record opaque is a
-    shelf ticket instead (M27/P6): `DeliveryShelf.Shared.Put` roots the state, as the
-    `GCHandle` did, and returns the ticket, `Find` gives the state back only for exactly that
-    ticket, and `Remove` lets the state go.
+    ticket on the producer's shelf instead (M27/P6): `Put` on the shelf roots the state, as a
+    per-record `GCHandle` did, and returns the ticket, `Find` gives the state back only for
+    exactly that ticket, and `Remove` lets the state go. The sync callback's `self_` is the one
+    `GCHandle` per producer, over its shelf.
 
 **Rule (`_cb` completion):**
 
@@ -1011,8 +1013,15 @@ callback of M14/P1 (the old form C) is replaced by `Callback_t`.
     rule below says, unless its callback already ran inside that send. A ticket that finds no
     state (never expected: the core calls once per record) is traced once with
     `Trace.TraceError` and ignored.
-  - **The shelf** (`Internal/DeliveryShelf.cs`): one static instance for every producer; spots in
-    chunks of 16,384 that never move; `Put` and `Remove` lock-free (one CAS on a free-list head
+  - **The shelf** (`Internal/DeliveryShelf.cs`): one per producer (a mock's too, which its sends,
+    with their own per-record `Callback_t`, never use), held by its `DeliveryReporter` (the state's
+    side) and, on a real producer, by the sync callback's `self_`
+    `GCHandle` (the core's side: `on_completion` finds the shelf through `self_`, then the state
+    through the ticket). That `GCHandle` is freed with the callback handle after the producer's
+    destroy has returned (`NativeProducer.AfterDestroy`), when no callback can come any more, and
+    on the constructor's failure path; never earlier, or a late callback finds no shelf, and
+    never leaked, or the shelf and its states outlive the producer. Spots live in chunks of
+    16,384 that never move; `Put` and `Remove` lock-free (one CAS on a free-list head
     whose high 32 bits are a version), only growing takes a lock, which holds no other lock and
     runs no user or native code. The ticket is `(turn << 32) | (spot + 1)` where a pointer has 64
     bits, so a ticket whose spot was handed out again finds nothing, and `spot + 1` in a 32-bit
@@ -1138,8 +1147,9 @@ no-throw rule matters most there, since the frame below is Rust.
     `TraceListener`, and the other records unaffected.
   - Aggressive GC while sends are in flight does not collect a delegate.
   - `GCHandle` balance: after a burst and `Dispose`, every per-record state is collectable (no
-    leak), and none is freed early (no crash under GC stress). On a real producer the shelf holds
-    no more states after a burst and `Dispose` than before it; `DeliveryShelfTests` checks that a
+    leak), and none is freed early (no crash under GC stress). On a real producer its shelf holds
+    no state after a burst and `Dispose`, and the shelf itself is collected once the producer is
+    destroyed, closed first or collected without a close; `DeliveryShelfTests` checks that a
     spot is never held by two states at once, under cross-thread `Put` / `Remove`, on a short free
     list and under concurrent growth. The CI job `verify-dotnet (Windows x86)` runs the unit tests
     in a 32-bit process, so it covers the narrow ticket; a test of the turn check asserts it only
