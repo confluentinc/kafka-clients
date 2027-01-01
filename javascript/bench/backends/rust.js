@@ -214,6 +214,10 @@ class Consumer {
       'client.id': 'javascript-rust-consumer-perf',
       'auto.offset.reset': this.ends === null ? 'latest' : 'earliest',
       'enable.auto.commit': 'true',
+      // The system sizes the socket's receive buffer, as it does for the other
+      // two clients. At the default, Java's 64 KiB, a large record takes
+      // several network round trips.
+      'receive.buffer.bytes': '-1',
       ...tuning,
       ...saslConfig(cfg.sasl),
     };
