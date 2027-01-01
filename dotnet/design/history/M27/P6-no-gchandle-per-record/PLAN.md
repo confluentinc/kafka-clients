@@ -441,9 +441,11 @@ Each test makes its own `DeliveryShelf`, so tests running in parallel (`Assembly
 
 Tests 5 and 8 run on **arm64** (the laptop; arm64 reorders memory more freely, so it is the stricter check) and on
 **x64** (CI's Linux x64, or an `linux/amd64` container locally). The required CI job `verify-dotnet (Windows x86)`
-runs the whole unit suite in a 32-bit process (`.semaphore/semaphore.yml:830-832`, listed in `REQUIRED_CI_JOBS`), so
+runs the whole unit suite in a 32-bit process on a master build (a pull request runs the selected tests;
+`.semaphore/semaphore.yml:830-832`, listed in `REQUIRED_CI_JOBS`), so
 test 2 asserts the turn check only where a pointer has 64 bits, and D1's behaviour where it has 32 (finding 143-1);
-test 9 checks both ticket forms on any machine. (An earlier draft of this plan said no CI job runs 32-bit; that was
+test 9 checks both ticket forms on any machine. A tenth test, a short free list (all but 16 spots held) under 8
+threads, catches a free list without its version every time (finding 143-3). (An earlier draft of this plan said no CI job runs 32-bit; that was
 wrong.)
 
 ### 10.3 New broker tests, in `KafkaProducerBrokerTests.cs`
@@ -512,6 +514,8 @@ list for the whole process. (a) Measure it (§13.1) and require that no multi-th
   (`…/scratchpad/m27/run_one_counters.sh`): sync and async, 1 KiB and 100 B, before and after (8 runs). Reported: GC
   pause %, GCs per second by generation, bytes allocated per record.
 - **Cloud:** one run of `run-perf-tests-cloud`, 1 KiB unbounded, the four .NET arms, at the tip.
+- **Report:** the per-record CPU before and after; msg/s, p50 and p99 per cell; the GC
+  counters; the §13.1 tables; the cloud table next to Stage 5's.
 
 ### 13.1 Multi-threaded and multi-producer (D3)
 
@@ -528,7 +532,6 @@ cover the rest:
 
 **Gate (D3):** in every cell of both, "after" is not worse than "before" (`GCHandle`) beyond the spread of its own
 runs. Otherwise the stage stops for a decision.
-- **Report:** the per-record CPU before and after; msg/s, p50 and p99 per cell; the cloud table next to Stage 5's.
 
 ## 14. Files that change
 
