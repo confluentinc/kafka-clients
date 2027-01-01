@@ -29,7 +29,7 @@ namespace Confluent.Kafka.UnitTests.Interop;
 /// </summary>
 public sealed class NativeMethodsPrelinkTests
 {
-    private const int ExpectedImportCount = 1024;
+    private const int ExpectedImportCount = 1059;
 
     [Fact]
     public void EveryDllImport_ResolvesAgainstTheLoadedNative()

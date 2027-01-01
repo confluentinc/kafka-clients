@@ -4,6 +4,27 @@ All notable changes to the `Confluent.Kafka` .NET package are documented in this
 
 Before GA the public API is not stable, and an interface may change even in a minor release.
 
+## [Unreleased]
+
+### Common
+
+- Breaking: `Metrics()` on the producers and consumers returns a live,
+  read-only map, as Java's `metrics()`: it shows the metrics registered or
+  removed after the call, and it still answers after the client is closed. It
+  returned a copied `Dictionary` and threw `IllegalStateException` after
+  close. The mock consumers still throw after close, as Java's `MockConsumer`.
+- Breaking: every value of that map is a `KafkaMetric`, and `MetricValue()`
+  measures when it is called. The values were snapshots that kept the number
+  from the moment `Metrics()` was called, and a cast to `KafkaMetric` failed.
+  Read `MetricValue()` once into a variable where a value must stay fixed, and
+  compare metrics by `MetricName`: two lookups return two `KafkaMetric`
+  objects for one metric.
+- `KafkaMetric`'s remaining Java members, `Config()`, `Config(MetricConfig)`,
+  `IsMeasurable()` and `Measurable()`, with the
+  `Confluent.Kafka.Common.Metrics` types they use: `MetricConfig`, `Quota`,
+  `Sensor.RecordingLevel`, `IMetricValueProvider<T>`, `IMeasurable` and
+  `IGauge<T>`.
+
 ## [4.4.0-beta.1] - 2026-11-30
 
 First preview release of the 4.4.0 .NET client, built on the Confluent Kafka
