@@ -2,8 +2,8 @@
 
 Status: **agreed** 2026-12-31 (production change, .NET only). Actor and Critic number: N=143. Decisions (§12): D1 (a),
 D2 (a), as recommended; 2027-01-01: the turn is kept, Critic 143's five findings are approved (test edits included),
-and D3 (a) adds the multi-threaded measurement and gate (§13.1); D4 (agreed 2027-01-01, §17): one shelf per producer,
-kept only if the cloud run clears the rule of §17.3.
+and D3 (a) adds the multi-threaded measurement and gate (§13.1); D4 (agreed 2027-01-01, §16): one shelf per producer,
+kept only if the cloud run clears the rule of §16.3.
 
 Branch `dev_prashah_m27_dotnet_perf`, on top of Stage 5 (tip `87a9d5426`). Line numbers are at `87a9d5426`.
 
@@ -502,8 +502,8 @@ list for the whole process. (a) Measure it (§13.1) and require that no multi-th
 `GCHandle`; if one is, stop and bring options (one shelf per producer, or several free lists) before continuing.
 **Agreed: (a).**
 
-**D4 — after the D3 measurement (§17).** One shelf per producer, accepting about +0.5 points of GC pause with one
-producer as a known trade-off, and the cloud run decides whether Stage 6 stays (§17.3). **Agreed 2027-01-01.**
+**D4 — after the D3 measurement (§16).** One shelf per producer, accepting about +0.5 points of GC pause with one
+producer as a known trade-off, and the cloud run decides whether Stage 6 stays (§16.3). **Agreed 2027-01-01.**
 
 ## 13. How it is measured
 
@@ -561,14 +561,14 @@ test; 4. the rule texts.
 - **More states in flight than memory allows**: as today with `GCHandle`, sending then fails with out-of-memory,
   before the record reaches the core.
 
-## 17. Measured for D3, and the per-producer shelf (D4)
+## 16. Measured for D3, and the per-producer shelf (D4)
 
 All runs local (3 brokers in Docker, client on vCPUs 0–8, brokers on 9–17); before = Stage 5 `87a9d5426`, after =
 Stage 6 `8cdbfe125`; scripts and results in the scratchpad (`m27/run_p6_measure.sh`, `run_p6_experiments.sh`,
 `run_p6_equal*.sh`, `run_p6_fallback.sh`; `m27/results/p6`, `m27/results/p6exp`). Every run checked that each record's
 callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost tickets in the contention runs).
 
-### 17.1 What the shared shelf of §7 gave
+### 16.1 What the shared shelf of §7 gave
 
 | Measure | Result |
 |---|---|
@@ -578,7 +578,7 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 | Contention benchmark, one shelf for the process | tops out at about 2.8M tickets/s whatever the thread count; tight loop 44–50% below `GCHandle` at 2–4 pairs |
 | GC pause, unbounded | up to 17.5% → 39% (4 producers) — mostly a fuller buffer: same msg/s with ~60% more records in flight |
 
-### 17.2 Experiments, and why one shelf per producer
+### 16.2 Experiments, and why one shelf per producer
 
 - **Smaller chunks** (8,192 spots, under the 85,000-byte large-object limit): no change in GC. Rejected.
 - **One shelf per producer**, contention benchmark (million tickets/s, tight loop; with 1 µs of work per ticket in
@@ -592,7 +592,7 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 - **Spots holding a `GCHandle` made once and retargeted** (so the GC sees handles, as in Stage 5): the same GC pause
   as the shelf, and less of the CPU gain (+3.5% CPU with one thread). Rejected.
 
-### 17.3 The change (D4), and the rule that decides
+### 16.3 The change (D4), and the rule that decides
 
 ```
  create a producer:  shelf = new DeliveryShelf()
@@ -613,7 +613,7 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
   run's sync librdkafka arm is at least 4 points better than Stage 5's −4.2% (Semaphore `d3d95244`). Otherwise the
   stage is dropped and the `GCHandle` kept. A result within 1 point of the line gets one repeat run.
 
-## 18. Not verified
+## 17. Not verified
 
 - Nothing was built or run for this plan. The behaviour is read from the code at `87a9d5426`.
 - The −6% comes from the scratch prototype (`DeliverySlots`, static, spot number only, a fixed limit of 4.2 million
