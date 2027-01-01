@@ -469,12 +469,17 @@ wrong.)
  check 3: per (thread, partition), callback offsets rise in send order → order kept
  check 4: a consumer reads all 100,000 values once, per (thread,
           partition) in send order                                     → no data loss, order kept
- check 5: after Close, DeliveryShelf.Shared holds no more states
-          than before the test began                                  → every ticket returned
+ check 5: after Close, the producer's own shelf holds 0 states
+          (D4, §16.3; first written against a process-wide shelf)     → every ticket returned
 ```
 
-(The producer uses Java's defaults, idempotence on, so per-partition order is a promise. The broker classes run one
-after another (`BrokerCollection`), which is what makes check 5's before/after count meaningful.)
+(The producer uses Java's defaults, idempotence on, so per-partition order is a promise.)
+
+**`Close_WithRecordsInFlight_RunsEveryCallbackOnce_AndCompletesEveryFuture`** (added with D4), for both producers:
+1,000 records with a callback each, held in one batch (`linger.ms` 60000), then `Close()` with no flush. It requires
+that records were still in flight when the close began, then that every callback ran once and every future is done and
+did not fail: the one test of a close with records buffered, and the one that catches the shelf's `self` handle freed
+before the destroy.
 
 ## 11. Rule and doc texts
 
@@ -624,10 +629,8 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 ## 17. Not verified
 
 - Nothing was built or run for this plan. The behaviour is read from the code at `87a9d5426`.
-- The −6% comes from the scratch prototype (`DeliverySlots`, static, spot number only, a fixed limit of 4.2 million
-  spots), not from this code. The turn check, the unlimited growth and the shared instance are new: they add one
-  compare in Find and one static field read per call, and are not measured.
+- §9's −6% came from the scratch prototype (`DeliverySlots`, static, spot number only, a fixed limit of 4.2 million
+  spots); §16 then measured this code, and D4's shelf per producer with the turn check (§16.2).
 - The diagram in §5 writes `DeliveryShelf.Put` for short; the code calls the producer's shelf (`_reporter.Shelf.Put`).
 - The cloud gain of the shelf alone is an expectation (§9); only shelf plus option A was run in the cloud, once.
-- How the one shared free list behaves with many threads and several producers (§13.1) was not measured for the
-  plan; the prototype A/B used one sending thread.
+- The final measurement of the D4 code, and the cloud run that decides (§16.3), come after the review.
