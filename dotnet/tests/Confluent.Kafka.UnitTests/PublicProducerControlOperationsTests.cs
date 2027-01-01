@@ -56,6 +56,7 @@ public sealed class PublicProducerControlOperationsTests
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default);
+            WaitUntilSendEntered(producer, send);
             await Task.Delay(Settle);
             Assert.False(send.IsCompleted, "the send did not wait for metadata");
 
@@ -107,6 +108,7 @@ public sealed class PublicProducerControlOperationsTests
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default);
+            WaitUntilSendEntered(producer, send);
             await Task.Delay(Settle);
             Assert.False(send.IsCompleted, "the send did not wait for metadata");
 
@@ -159,13 +161,10 @@ public sealed class PublicProducerControlOperationsTests
         {
             KafkaProducer<byte[], byte[]> producer = Sync(maxBlockMs);
             destroys = WatchDestroy(producer);
-            partitions = Task.Factory.StartNew(
-                () => producer.PartitionsFor(topic),
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+            BlockingCall call = BlockingCall.StartGet(() => producer.PartitionsFor(topic));
+            call.AssertBlocked();
             await Task.Delay(Settle);
-            Assert.False(partitions.IsCompleted, "PartitionsFor did not wait for metadata");
+            call.AssertBlocked();
 
             closingThread = await TestTimeout.Run(
                 () => Task.Factory.StartNew(
@@ -178,6 +177,8 @@ public sealed class PublicProducerControlOperationsTests
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default),
                 Deadline);
+            partitions = Task.FromException<IReadOnlyList<PartitionInfo>>(
+                Assert.IsAssignableFrom<Exception>(call.Join()));
         }
         else
         {

@@ -26,6 +26,8 @@ using Confluent.Kafka.Internal;
 using Confluent.Kafka.Internal.Interop;
 using Confluent.Kafka.Producer;
 
+using Xunit;
+
 namespace Confluent.Kafka.UnitTests;
 
 /// <summary>
@@ -64,9 +66,7 @@ internal static class UnreachableProducers
 
     internal static DestroyLog WatchDestroy(object producer, Action? onDestroy = null)
     {
-        NativeProducer native = (NativeProducer)producer.GetType()
-            .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
-            .GetValue(producer)!;
+        NativeProducer native = NativeOf(producer);
         FieldInfo afterDestroy = typeof(SafeProducerHandle)
             .GetField("_afterDestroy", BindingFlags.NonPublic | BindingFlags.Instance)!;
         Action release = (Action)afterDestroy.GetValue(native.Handle)!;
@@ -79,6 +79,25 @@ internal static class UnreachableProducers
         }));
         return log;
     }
+
+    // Waits until a synchronous Send, the producer's only call, is counted in use or has ended: a close before the
+    // count refuses the send instead of waking it. The caller must still allow time for the send to reach its wait in
+    // the core, which .NET cannot see.
+    internal static void WaitUntilSendEntered(object producer, Task send)
+    {
+        NativeProducer native = NativeOf(producer);
+        object uses = typeof(NativeProducer).GetField("_uses", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(native)!;
+        FieldInfo count = uses.GetType().GetField("_count", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        Assert.True(
+            SpinWait.SpinUntil(() => send.IsCompleted || (int)count.GetValue(uses)! > 0, Deadline),
+            $"The send was neither counted in use nor ended within {Deadline}.");
+    }
+
+    private static NativeProducer NativeOf(object producer) =>
+        (NativeProducer)producer.GetType()
+            .GetField("_native", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetValue(producer)!;
 
     private static Dictionary<string, object?> Config(object maxBlockMs) =>
         new Dictionary<string, object?>
