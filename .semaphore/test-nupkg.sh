@@ -21,8 +21,9 @@
 # an empty NuGet cache, so nothing but the package can be used. It is built on this machine and
 # run for net10.0 and net8.0: on macOS on the runner, on Linux on the runner and then in a
 # container of each distribution of DISTRO_IMAGES, which mounts the runner's .NET install and
-# the build. A self-contained `dotnet publish` for this machine's RID must carry the native
-# library and run. With a package directory, the binding's unit tests then run against the
+# the build, and in ALPINE_IMAGE, whose own .NET runs the build, as the runner's needs glibc. A
+# self-contained `dotnet publish` for this machine's RID must carry the native
+# library and run, and on Linux one for the musl RID must run in ALPINE_IMAGE. With a package directory, the binding's unit tests then run against the
 # package too, on the runner: the unit-test project's -p:ConfluentKafkaPackageVersion swaps its
 # project reference for the package, so the assembly and the native library both come from it.
 # Some of them read the Java sources of the kafka submodule, which must be checked out.
@@ -37,7 +38,8 @@
 #       `<sha256>  <package>` to it once every test has passed.
 #   .semaphore/test-nupkg.sh --smoke <package-dir>
 #       Runs the smoke tests on this machine only (make -C dotnet package-check-dotnet).
-# Override the distribution list (Linux) with DISTRO_IMAGES="img1 img2 ...".
+# Override the distribution list (Linux) with DISTRO_IMAGES="img1 img2 ...", and the Alpine image,
+# which must have the .NET 10 runtime, with ALPINE_IMAGE.
 
 set -eu
 
@@ -45,6 +47,7 @@ set -eu
 # netstandard2.0 assembly and its dependencies (the package has no net8.0 one); it runs on .NET 10
 # (RollForward in PackageSmoke.csproj), as no .NET 8 runtime is installed.
 SMOKE_TFMS="net10.0 net8.0"
+: "${ALPINE_IMAGE:=mcr.microsoft.com/dotnet/runtime:10.0-alpine}"
 # The unit tests' framework against the package.
 UNIT_TFMS="net10.0"
 
@@ -243,6 +246,12 @@ if [ "$(uname -s)" = "Linux" ] && [ "$mode" != smoke ]; then
                 "$run_img" /opt/dotnet/dotnet "bin/Release/$tfm/PackageSmoke.dll" "$VERSION"
         done
     done
+    retry docker pull -q "$ALPINE_IMAGE"
+    for tfm in $SMOKE_TFMS; do
+        echo "== smoke test, $tfm, on $ALPINE_IMAGE =="
+        docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work/smoke":/smoke:ro -w /smoke \
+            "$ALPINE_IMAGE" dotnet "bin/Release/$tfm/PackageSmoke.dll" "$VERSION"
+    done
 fi
 
 if [ "$mode" != smoke ]; then
@@ -260,6 +269,20 @@ if [ "$mode" != smoke ]; then
     )
     [ -f "$work/publish/$lib" ] || die "the self-contained publish for $rid has no $lib"
     "$work/publish/PackageSmoke" "$VERSION"
+
+    if [ "$(uname -s)" = "Linux" ]; then
+        musl_rid="linux-musl-${rid#linux-}"
+        echo "== self-contained publish for $musl_rid, on $ALPINE_IMAGE =="
+        (
+            cd "$work/smoke"
+            retry dotnet restore --configfile nuget.config -r "$musl_rid" -p:ConfluentKafkaVersion="$VERSION"
+            dotnet publish --no-restore -c Release -f net10.0 -r "$musl_rid" --self-contained \
+                -p:ConfluentKafkaVersion="$VERSION" -o "$work/publish-musl"
+        )
+        [ -f "$work/publish-musl/$lib" ] || die "the self-contained publish for $musl_rid has no $lib"
+        docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$work/publish-musl":/publish:ro \
+            "$ALPINE_IMAGE" /publish/PackageSmoke "$VERSION"
+    fi
 fi
 
 if [ "$mode" = full ]; then

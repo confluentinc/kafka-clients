@@ -20,7 +20,8 @@
 # it, and stages them under python/native/, where .semaphore/build-wheels.sh
 # finds them. On Linux the library is built inside a manylinux container, so
 # that it runs on every distribution the wheel's manylinux tag covers: the
-# script starts the container and runs itself inside it with --in-docker. On
+# script starts the container and runs itself inside it with --in-docker. In
+# a musllinux container it is the library for musl-based Linux (Alpine). On
 # macOS it builds on the runner, for the macOS version in
 # MACOSX_DEPLOYMENT_TARGET, which must be the one the wheels are built for.
 # Must be POSIX sh.
@@ -114,12 +115,15 @@ if [ "${1:-}" = "--in-docker" ]; then
 
     # Build dependencies of aws-lc-rs, the rustls crypto backend: cmake and
     # perl, and nasm on x86_64.
-    if command -v dnf >/dev/null 2>&1; then PKG=dnf; else PKG=yum; fi
-    command -v cmake >/dev/null 2>&1 || retry "$PKG" install -y cmake
-    command -v perl  >/dev/null 2>&1 || retry "$PKG" install -y perl
-    command -v make  >/dev/null 2>&1 || retry "$PKG" install -y make
+    if command -v apk >/dev/null 2>&1; then PKG="apk add --no-cache"
+    elif command -v dnf >/dev/null 2>&1; then PKG="dnf install -y"
+    else PKG="yum install -y"; fi
+    # $PKG is a command and its arguments.
+    command -v cmake >/dev/null 2>&1 || retry $PKG cmake
+    command -v perl  >/dev/null 2>&1 || retry $PKG perl
+    command -v make  >/dev/null 2>&1 || retry $PKG make
     if [ "$(uname -m)" = "x86_64" ]; then
-        command -v nasm >/dev/null 2>&1 || retry "$PKG" install -y nasm
+        command -v nasm >/dev/null 2>&1 || retry $PKG nasm
     fi
 
     build_and_stage /io libconfluent_kafka.so

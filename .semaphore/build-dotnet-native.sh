@@ -15,14 +15,14 @@
 # limitations under the License.
 #
 #
-# Builds the native library of this machine's RID for the Confluent.Kafka NuGet package, for
+# Builds the native library of this machine's RID, or with --musl of its musl RID, for the Confluent.Kafka NuGet package, for
 # the "Release (.NET): native library" blocks of release.yml. It is the library the Python
 # wheels carry, built the same way (.semaphore/build-ffi-library.sh): on Linux in the
-# manylinux_2_28 image that build-wheels.sh uses, so that it needs glibc 2.28 at most; on macOS
-# for macOS 11.0. build-dotnet-native.ps1 builds the Windows libraries. Must be POSIX sh.
+# manylinux_2_28 image that build-wheels.sh uses, so that it needs glibc 2.28 at most, or with
+# --musl in the musllinux_1_2 image of the same tag, for Alpine; on macOS for macOS 11.0. build-dotnet-native.ps1 builds the Windows libraries. Must be POSIX sh.
 #
 # Usage, from the repository root (on macOS with MACOSX_DEPLOYMENT_TARGET=11.0):
-#   .semaphore/build-dotnet-native.sh <out-dir>
+#   .semaphore/build-dotnet-native.sh [--musl] <out-dir>
 # Writes <out-dir>/<rid>/<library> and <out-dir>/<rid>/confluent_kafka_bindings.h, the header of
 # that library's C ABI, which the package's unit tests compare the assembly with. <out-dir> must
 # not exist or be empty. On Linux the library is built from the committed HEAD.
@@ -34,18 +34,25 @@ die() {
     exit 1
 }
 
-[ $# -eq 1 ] || { echo "Usage: $0 <out-dir>" >&2; exit 2; }
+libc=
+if [ "${1:-}" = --musl ]; then
+    libc=musl
+    shift
+fi
+[ $# -eq 1 ] || { echo "Usage: $0 [--musl] <out-dir>" >&2; exit 2; }
 out="$1"
 [ -f .semaphore/build-ffi-library.sh ] || die "run from the repository root"
 if [ -e "$out" ] && [ -n "$(ls -A "$out")" ]; then
     die "$out is not empty"
 fi
 
-case "$(uname -s)-$(uname -m)" in
+case "$(uname -s)-$(uname -m)${libc:+-$libc}" in
     Linux-x86_64) rid=linux-x64 ;;
     Linux-aarch64) rid=linux-arm64 ;;
+    Linux-x86_64-musl) rid=linux-musl-x64 ;;
+    Linux-aarch64-musl) rid=linux-musl-arm64 ;;
     Darwin-arm64) rid=osx-arm64 ;;
-    *) die "the package has no RID for $(uname -s) $(uname -m)" ;;
+    *) die "the package has no ${libc:+$libc }RID for $(uname -s) $(uname -m)" ;;
 esac
 
 case "$rid" in
@@ -53,7 +60,11 @@ case "$rid" in
         lib=libconfluent_kafka.so
         tag=$(sed -n 's/^MANYLINUX_TAG=//p' .semaphore/build-wheels.sh)
         [ -n "$tag" ] || die "could not read MANYLINUX_TAG from .semaphore/build-wheels.sh"
-        sh .semaphore/build-ffi-library.sh "quay.io/pypa/manylinux_2_28_$(uname -m):$tag"
+        case "$rid" in
+            linux-musl-*) image=musllinux_1_2 ;;
+            *) image=manylinux_2_28 ;;
+        esac
+        sh .semaphore/build-ffi-library.sh "quay.io/pypa/${image}_$(uname -m):$tag"
         ;;
     osx-*)
         lib=libconfluent_kafka.dylib
