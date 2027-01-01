@@ -657,7 +657,9 @@ class Consumer(Generic[K, V], _ConsumerState):
             committed: dict[TopicPartition, OffsetAndMetadata | None] = self._reentrant_use(
                 "committed", partition_list, timeout_ms)
             return committed
-        return self._run_sync(*self._committed_spec(partition_list, timeout_ms))
+        fetched: dict[TopicPartition, OffsetAndMetadata | None] = self._run_sync(
+            *self._committed_spec(partition_list, timeout_ms))
+        return fetched
 
     def _c_current_lag(self, topic_partition: TopicPartition) -> int | None:
         if self._in_callback():
@@ -673,14 +675,17 @@ class Consumer(Generic[K, V], _ConsumerState):
         if self._in_callback():
             infos: list[PartitionInfo] = self._reentrant_use("partitions_for", topic, timeout_ms)
             return infos
-        return self._run_sync(*self._partitions_for_spec(topic, timeout_ms))
+        fetched: list[PartitionInfo] = self._run_sync(*self._partitions_for_spec(topic, timeout_ms))
+        return fetched
 
     def _c_list_topics(self, timeout: Duration = MISSING) -> dict[str, list[PartitionInfo]]:
         timeout_ms = self._timeout_ms(timeout)
         if self._in_callback():
             topics: dict[str, list[PartitionInfo]] = self._reentrant_use("list_topics", timeout_ms)
             return topics
-        return self._run_sync(*self._list_topics_spec(timeout_ms))
+        fetched: dict[str, list[PartitionInfo]] = self._run_sync(
+            *self._list_topics_spec(timeout_ms))
+        return fetched
 
     def _c_pause(self, partitions: Iterable[TopicPartition]) -> None:
         self._tp_op("pause", _lib.Consumer_pause_cb, partitions)
@@ -697,7 +702,9 @@ class Consumer(Generic[K, V], _ConsumerState):
             found: dict[TopicPartition, OffsetAndTimestamp | None] = self._reentrant_use(
                 "offsets_for_times", timestamps, timeout_ms)
             return found
-        return self._run_sync(*self._offsets_for_times_spec(timestamps, timeout_ms))
+        fetched: dict[TopicPartition, OffsetAndTimestamp | None] = self._run_sync(
+            *self._offsets_for_times_spec(timestamps, timeout_ms))
+        return fetched
 
     def _long_offsets(self, op: str, fn: Any, partitions: Iterable[TopicPartition],
                       timeout: Duration) -> dict[TopicPartition, int]:
@@ -707,7 +714,9 @@ class Consumer(Generic[K, V], _ConsumerState):
             offsets: dict[TopicPartition, int] = self._reentrant_use(op, partition_list,
                                                                       timeout_ms)
             return offsets
-        return self._run_sync(*self._long_offsets_spec(fn, partition_list, timeout_ms))
+        fetched: dict[TopicPartition, int] = self._run_sync(
+            *self._long_offsets_spec(fn, partition_list, timeout_ms))
+        return fetched
 
     def _c_beginning_offsets(self, partitions: Iterable[TopicPartition],
                              timeout: Duration = MISSING) -> dict[TopicPartition, int]:

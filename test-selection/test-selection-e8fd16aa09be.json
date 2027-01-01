@@ -1,0 +1,38 @@
+{
+  "base": "origin/master",
+  "changed_files": [
+    "M python/confluent_kafka/consumer/async_consumer.py",
+    "M python/confluent_kafka/consumer/consumer.py"
+  ],
+  "created": 1797929301,
+  "head": "e8fd16aa09beeaff04d16102db609e951df8803e",
+  "merge_base": "488d75116faeb2fd6e31ba442183d222ef410bc7",
+  "python": {
+    "grpc": [],
+    "integration": [],
+    "performance": [],
+    "soak": [
+      "soak/test/test_soakclient.py"
+    ],
+    "static": [
+      "test/static/test_no_duplicated_null_checks.py"
+    ],
+    "typecheck": [],
+    "unit": [],
+    "verifiable_clients": [
+      "verifiable_clients/test/test_verifiable_consumer.py"
+    ]
+  },
+  "reasons": {
+    "python.grpc": "The Python gRPC server serves the harness's consumer operations, which many integration cases use, through the changed Consumer methods.",
+    "python.integration": "The broker tests (consumer, timed overloads, transactions, rebalance, asyncio and others) call the changed sync and async consumer methods through the FFI.",
+    "python.performance": "The consumer and transactional performance tests use the changed consumer offset and metadata methods.",
+    "python.soak": "soakclient imports and drives the Python consumer, and its test imports soakclient.",
+    "python.static": "test_no_duplicated_null_checks parses consumer/consumer.py and consumer/async_consumer.py by name.",
+    "python.typecheck": "The change is a fix for mypy --strict errors in consumer.py and async_consumer.py, so the typecheck is the test that checks it.",
+    "python.unit": "The changed modules are imported with confluent_kafka and run the committed, position, list_topics, partitions_for, offsets_for_times and beginning/end offsets paths that the mock and real consumer unit tests call.",
+    "python.verifiable_clients": "The verifiable consumer is built on the changed Consumer class."
+  },
+  "tree": "b9a9349c45ff2f16804917887fbd83dd6594e227",
+  "version": 2
+}
