@@ -628,7 +628,7 @@ callback ran exactly once (about 3 billion records, none lost or doubled; 0 lost
 
 ## 17. Not verified
 
-- Nothing was built or run for this plan. The behaviour is read from the code at `87a9d5426`.
+- The plan was first written from the code at `87a9d5426`, before anything was built; §16 records what was then measured.
 - §9's −6% came from the scratch prototype (`DeliverySlots`, static, spot number only, a fixed limit of 4.2 million
   spots); §16 then measured this code, and D4's shelf per producer with the turn check (§16.2).
 - The diagram in §5 writes `DeliveryShelf.Put` for short; the code calls the producer's shelf (`_reporter.Shelf.Put`).
