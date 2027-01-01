@@ -502,7 +502,7 @@ awaits it (decision 9).
 
 | Handle | Category | Created by | Freed by |
 |---|---|---|---|
-| `KafkaProducer_t` / `MockProducer_t`, held as its `Producer` view | 1 | `KafkaProducer_new`; the `MockProducer_with_*_err` constructors (BH:38809-38840) | `ReleaseHandle` → `KafkaProducer_destroy_err` (BH:38787-38800) / `MockProducer_destroy_err` (BH:38855-38867), only after `CloseExplicitly` |
+| `KafkaProducer_t` / `MockProducer_t`, held as its `Producer` view | 1 | `KafkaProducer_new`; the `MockProducer_with_*_err` constructors (BH:38809-38840) | `ReleaseHandle` → `KafkaProducer_destroy_err` (BH:38787-38800) / `MockProducer_destroy_err` (BH:38855-38867), when the collector releases the handle, closed or not (`SafeClientHandle`) |
 | the config `kafka_Map_t`, `ProducerConfig_t` | 1, short-lived | the binding | the binding, after `KafkaProducer_new` |
 | `ProducerRecord_t` | 2 | the binding, per send: `ProducerRecord_with_partition_timestamp_key` (BH:60257), `ProducerRecord_with_partition_key_headers` (BH:60211) or `ProducerRecord_with_options` (BH:60286), §A4 | the binding, right after the send call |
 | `ProducerRecordOptionsBuilder_t`, for a record with headers and a timestamp | 2 | the binding, per send (`ProducerRecordOptionsBuilder_new_err`, BH:60461) | the binding, after `build` (`ProducerRecordOptionsBuilder_destroy_err`, BH:60627) |
@@ -528,8 +528,10 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
     handle throws `ObjectDisposedException`, which the binding turns into the closed client's
     `IllegalStateException` (§A5) wherever it can reach the caller. A class-only call (the `MockProducer_*` functions)
     takes `DangerousAddRefClass` and passes the stored class pointer. The destroy runs only from
-    `ReleaseHandle`, with the class pointer and no `AddRef`, when the collector releases the handle,
-    closed or not: it never blocks and runs no callback, and one the core refuses is retried on a
+    `ReleaseHandle` (besides the constructors, which destroy the class pointer when its
+    `__as_Producer_err` fails, before any handle exists: `NativeProducer.Started`,
+    `NativeProducer.CreateMock`), with the class pointer and no `AddRef`, when the collector
+    releases the handle, closed or not: it never blocks and runs no callback, and one the core refuses is retried on a
     helper thread; the action given to `ReleaseAfterDestroy` (`NativeProducer.AfterDestroy`) runs
     once the destroy has returned, on the finalizer thread or that helper thread
     (`Internal/Interop/SafeClientHandle.cs`, since `2a2e5b316`).
@@ -577,9 +579,11 @@ one `PartitionsFor` delivers is the reader's). Read the signature, not the prefi
 
 **Why:** a `SafeHandle` is the robust form of "destroy exactly once", even through exceptions.
 Every operation takes the view, so the view is the handle; the class pointer is needed only by
-the destroy and the mock's own functions (decision 6). The destroy blocks, runs pending
-callbacks on its thread and invalidates every view, so it runs only on the closing thread after
-the drain thread is joined (decision 7). A reference held across a `_cb` completion would be
+the destroy and the mock's own functions (decision 6). The destroy never blocks and runs no
+callback, but invalidates every view (BH:58665-58666), so it runs only once nothing uses the
+handle: the collector releases it, and the core refuses a destroy called inside a call or
+callback of the producer, or while callbacks are still owed, which `SafeClientHandle` retries on a
+helper thread (BH:58680-58689). A reference held across a `_cb` completion would be
 released on the drain thread, which could then run the destroy inside `__execute_callbacks`
 (ledger 79 4b).
 
@@ -1870,22 +1874,25 @@ const-ness and its header text decide, not the type name:
         while new ones are refused as closed, so no `Poll` starts deserializing after it. This closes ledger
         384's window, where a `Dispose` from another thread disposed the deserializers under a running `Poll`.
 
-    Destroy first wakes the op still waiting (it fails with `WAKEUP`), awaits the
-    `_cb` ops in flight, runs every pending callback on the destroying thread so each
-    fires once, drops the consumer, which closes it if it was never closed, and
-    shuts its runtime down (BH:33146-33153 at `3f8a5bc6`). So the closing thread can
-    run user callbacks, which may use the view only to report. No other call may use
-    the consumer while destroy runs (BH:33160-33162 at `3f8a5bc6`): that is what
-    waiting for the in-flight uses guarantees.
+    Destroy never blocks and never runs a callback: a listener or commit callback the
+    consumer has not called yet never fires. An operation in flight is woken, and a
+    `KafkaConsumer` not yet closed is closed as `close()` closes it, with no listener or
+    commit callback invoked (BH:51790-51798); a `MockConsumer`'s destroy does not close it
+    (BH:51884-51885). The `_err` twin refuses while the client still owes callbacks
+    (BH:51812-51814), and `SafeClientHandle` retries it on a helper thread after running
+    them with `__execute_callbacks`. No other call may use the consumer while destroy
+    runs (BH:33160-33162 at `3f8a5bc6`): that is what waiting for the in-flight uses
+    guarantees.
 
   - `SafeConsumerHandle : SafeHandle`, one per consumer class, following §A2's
     `SafeClientHandle` (decision 6): the view in `handle`, the class pointer in a
     field. `ReleaseHandle` destroys whenever the collector releases the handle, closed
     or not (`Internal/Interop/SafeClientHandle.cs`, since `2a2e5b316`). It passes the
     class pointer with no `AddRef`, because the handle is already being released. An
-    explicit close comes before the destroy; a consumer never closed is closed by the
-    destroy itself. Guard use-after-close with the closed consumer's
-    `IllegalStateException` (§B5), checked before any P/Invoke.
+    explicit close comes before the destroy; a `KafkaConsumer` never closed is closed by
+    the destroy itself (BH:51796-51797), a `MockConsumer` is not (BH:51884-51885). Guard
+    use-after-close with the closed consumer's `IllegalStateException` (§B5), checked before
+    any P/Invoke.
   - **Every operation P/Invoke takes the `SafeHandle`** (decision 6), so the
     marshaller's call-scoped `AddRef` is a blocking form's in-flight use, for its
     whole run. A `_cb` form's P/Invoke returns at once, so its in-flight use is
@@ -1979,7 +1986,9 @@ in flight, one of which may be waiting on that very callback.
     the stored class pointer (§A2), and destroy, called from `ReleaseHandle` with the
     stored class pointer and no `AddRef`.
   - Calling `KafkaConsumer_destroy_err` inside `__execute_callbacks`, or from
-    anywhere but `ReleaseHandle`.
+    anywhere but `ReleaseHandle` and the constructors, which destroy the class pointer
+    when its `__as_Consumer_err` fails, before any handle exists
+    (`NativeConsumer.Started`, `NativeConsumer.NewMockHandle`).
   - Taking a reference on the consumer from a `ConsumerHandle` (the P8-D1 shape):
     the core's handle is weak, and a reference would defer the consumer's destroy
     again.
