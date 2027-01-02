@@ -15,16 +15,18 @@
 'use strict';
 
 // What the use-case tests (consumer_use_*.test.js, consumer_fail_*.test.js,
-// producer_use_*.test.js and producer_fail_*.test.js) share: the broker,
-// fresh names, string records written as an application writes them, the
-// configuration an application's consumer starts from, polling to a
-// condition, reading a partition back as the broker holds it, and closing
-// what a test left open.
+// producer_use_*.test.js, producer_fail_*.test.js, and the same two of
+// transaction_* and admin_*) share: the broker, fresh names, string records
+// written as an application writes them, the configuration an application's
+// consumer starts from, polling to a condition, reading a partition back as
+// the broker holds it, and closing what a test left open.
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 
+const { ExecutionError } = require('@confluentinc/kafka-javascript');
+const { Admin } = require('@confluentinc/kafka-javascript/admin');
 const { TopicPartition } = require('@confluentinc/kafka-javascript/common');
 const { StringDeserializer, StringSerializer } = require('@confluentinc/kafka-javascript/common/serialization');
 const { CloseOptions, KafkaConsumer } = require('@confluentinc/kafka-javascript/consumer');
@@ -33,6 +35,7 @@ const { HAS_TEST_SERVER, withTestServer } = require('../_test_server');
 const { createTopic, fetchRecords, topicMetadata, waitForBroker } = require('./_fetch_records');
 const { testBroker } = require('./_security');
 
+/** @typedef {import('@confluentinc/kafka-javascript/admin').AdminClientConfigs} AdminClientConfigs */
 /** @typedef {import('@confluentinc/kafka-javascript/consumer').ConsumerConfigs} ConsumerConfigs */
 /** @typedef {import('@confluentinc/kafka-javascript/producer').ProducerConfigs} ProducerConfigs */
 /** @typedef {'PLAINTEXT' | 'SSL' | 'SASL_PLAINTEXT' | 'SASL_SSL'} Protocol */
@@ -90,13 +93,15 @@ const TIMEOUT = 180000;
 const open = new Set();
 /** @type {Set<KafkaProducer<any, any>>} */
 const openProducers = new Set();
+/** @type {Set<Admin>} */
+const openAdmins = new Set();
 /** @type {Set<import('node:child_process').ChildProcess>} */
 const children = new Set();
 
 /**
  * Registers what every use-case file needs: a broker that listens before the
- * first test, and every consumer, producer and child process a test left
- * open closed after it. Prints, once, why the file skips.
+ * first test, and every consumer, producer, admin client and child process a
+ * test left open closed after it. Prints, once, why the file skips.
  *
  * @param {string} what the use case, for the skip message
  * @returns {jest.It} `test`, or `test.skip` without a broker
@@ -113,6 +118,8 @@ function useCaseTests(what) {
     open.clear();
     for (const producer of openProducers) await producer.close({ timeout: 0 }).catch(() => {});
     openProducers.clear();
+    for (const admin of openAdmins) await admin.close({ timeout: 0 }).catch(() => {});
+    openAdmins.clear();
   });
   return SKIP ? test.skip : test;
 }
@@ -288,6 +295,38 @@ function stringProducer(configs) {
  */
 function transactionalProducer(configs = {}) {
   return stringProducer({ ...clientConfigs(), 'transactional.id': freshName('txn'), ...configs });
+}
+
+/**
+ * An admin client of `configs`, the run's broker by default, closed at once
+ * after the test if the test does not close it.
+ *
+ * @param {AdminClientConfigs} [configs]
+ * @returns {Admin}
+ */
+function adminClient(configs = clientConfigs()) {
+  const admin = Admin.create(configs);
+  openAdmins.add(admin);
+  return admin;
+}
+
+/**
+ * The error `future` fails with: the cause of the ExecutionError that its
+ * get() rejects with. Fails when the future succeeds.
+ *
+ * @param {import('@confluentinc/kafka-javascript/common').KafkaFuture<any>} future
+ * @returns {Promise<Error>}
+ */
+async function failureOf(future) {
+  /** @type {unknown} */
+  let value;
+  try {
+    value = await future.get();
+  } catch (e) {
+    assert.ok(e instanceof ExecutionError && e.cause instanceof Error, `an ExecutionError with a cause, not ${String(e)}`);
+    return e.cause;
+  }
+  assert.fail(`the call succeeded with ${String(value)}`);
 }
 
 /**
@@ -617,6 +656,69 @@ public class ${name} implements MockInterceptor, Predicate<String> {
     }
 }
 `;
+  return withInterceptor(source, body);
+}
+
+/**
+ * Runs `body` while the brokers learn of a new topic whose name starts with
+ * `prefix` only `delayMs` after it was made, as busy brokers do: the
+ * controller makes a topic and answers, and each broker hears of it on its
+ * own. `brokerId` names the one that is late; without it, every broker is.
+ *
+ * @template T
+ * @param {{ prefix: string, delayMs: number, brokerId?: number }} late
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+function withLateTopics({ prefix, delayMs, brokerId }, body) {
+  const source = `
+package mockinterceptors;
+
+import static net.bytebuddy.matcher.ElementMatchers.named;
+
+import io.confluent.kafka.mockinjector.api.Interceptors;
+import io.confluent.kafka.mockinjector.api.MockInterceptor;
+import net.bytebuddy.agent.builder.AgentBuilder;
+import net.bytebuddy.asm.Advice;
+import org.apache.kafka.common.Uuid;
+import org.apache.kafka.image.MetadataDelta;
+
+public class LateTopics implements MockInterceptor {
+    @Override
+    public AgentBuilder configure(AgentBuilder builder, String registrationId) {
+        return builder.type(named("kafka.server.metadata.BrokerMetadataPublisher"))
+                .transform(Interceptors.advice(registrationId).advice(named("onMetadataUpdate"), Enter.class.getName()));
+    }
+
+    public static class Enter {
+        @Advice.OnMethodEnter
+        static void enter(@Advice.FieldValue("brokerId") int brokerId, @Advice.Argument(0) MetadataDelta delta) {
+            boolean late = false;
+            if (delta.topicsDelta() != null && ${brokerId === undefined ? 'true' : `brokerId == ${brokerId}`}) {
+                for (Uuid id : delta.topicsDelta().createdTopicIds()) {
+                    late = late || delta.topicsDelta().changedTopic(id).name().startsWith(${JSON.stringify(prefix)});
+                }
+            }
+            if (late) {
+                ${hold(delayMs)}
+            }
+        }
+    }
+}
+`;
+  return withInterceptor(source, body);
+}
+
+/**
+ * Runs `body` with the mock interceptor that the Java `source` holds on the
+ * brokers of every cluster.
+ *
+ * @template T
+ * @param {string} source
+ * @param {() => Promise<T>} body
+ * @returns {Promise<T>}
+ */
+function withInterceptor(source, body) {
   return withTestServer(async (server) => {
     const id = await server.uploadInterceptor(source);
     try {
@@ -700,10 +802,12 @@ module.exports = {
   SKIP_CLUSTER,
   TIMEOUT,
   UNKNOWN_MEMBER_COMMIT,
+  adminClient,
   appConfigs,
   clientConfigs,
   committedOffset,
   endOffset,
+  failureOf,
   freshName,
   knownIssue,
   metricValue,
@@ -726,5 +830,6 @@ module.exports = {
   waitUntil,
   withCluster,
   withFailingRequests,
+  withLateTopics,
   withSlowRequests,
 };
