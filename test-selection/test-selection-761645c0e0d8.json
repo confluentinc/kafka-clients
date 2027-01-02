@@ -1,0 +1,95 @@
+{
+  "base": "origin/master",
+  "c": {
+    "integration": [],
+    "unit": [
+      "serialization",
+      "bindings_header",
+      "kafka_consumer",
+      "kafka_producer",
+      "mock_consumer",
+      "mock_producer",
+      "consumer_callbacks",
+      "abort_on_null"
+    ]
+  },
+  "changed_files": [
+    "M .claude/rules/consumer-threading.md",
+    "M c/tests/test_serialization.c",
+    "M design/current/design.md",
+    "M rust/CHANGELOG.md",
+    "M rust/src/common/header/internals/record_header.rs",
+    "M rust/src/common/header/internals/record_headers.rs",
+    "M rust/src/common/record/internal/default_record.rs",
+    "M rust/src/common/utils/utils.rs",
+    "M rust/src/consumer/consumer_record.rs",
+    "M rust/src/consumer/internals/completed_fetch.rs",
+    "M rust/src/consumer/internals/fetch_collector.rs",
+    "M rust/src/ffi/common/header/internals/record_headers.rs",
+    "M rust/src/ffi/common/header/mod.rs",
+    "M rust/src/ffi/consumer/consumer_record.rs",
+    "M rust/src/ffi/precondition.rs",
+    "M rust/src/ffi/producer/producer_record.rs",
+    "M rust/src/producer/internals/producer_batch.rs",
+    "M rust/xtask/src/lint_custom/ffi_translation.rs"
+  ],
+  "created": 1796245459,
+  "dotnet": {
+    "examples": [],
+    "grpc": [],
+    "performance": [],
+    "soak": [],
+    "solution": []
+  },
+  "head": "761645c0e0d86fa521a0c8ec534a465ba92a94ff",
+  "merge_base": "50aea351410c7a07798b648ed0cdfb8acf1a6e2d",
+  "python": {
+    "grpc": [],
+    "integration": [],
+    "performance": [],
+    "soak": [],
+    "static": [
+      "test/static/test_ffi_twins.py"
+    ],
+    "unit": [],
+    "verifiable_clients": []
+  },
+  "reasons": {
+    "c.integration": "The gRPC C arm runs the integration harness through the changed FFI header and consumer code.",
+    "c.unit": "test_serialization gained a header-key test, the bindings header gains Header__key_bytes, and the producer, consumer and precondition FFI paths changed.",
+    "dotnet.examples": "The admin examples test produces records through the changed producer path.",
+    "dotnet.grpc": "The gRPC .NET arm runs the integration harness through the changed core.",
+    "dotnet.performance": "Performance tests produce and consume through the changed core.",
+    "dotnet.soak": "The soak client produces and consumes through the changed core.",
+    "dotnet.solution": "The .NET unit and integration tests cover headers, producing and consuming through P/Invoke into the changed FFI and core.",
+    "python.grpc": "The gRPC Python arm runs the integration harness through the changed core.",
+    "python.integration": "Broker produce and consume tests exercise the rewritten header encoding and lazy decoding.",
+    "python.performance": "Performance tests produce and consume through the changed core.",
+    "python.soak": "The soak client produces and consumes through the changed core.",
+    "python.static": "test_ffi_twins checks _confluentkafka.c against the regenerated bindings header, which declares a new function.",
+    "python.unit": "Python producer, consumer and header tests run the changed core through _confluentkafka.c and the FFI.",
+    "python.verifiable_clients": "The verifiable clients produce and consume through the changed core.",
+    "rust.chaos": "Chaos tests produce and consume through the changed record and header paths.",
+    "rust.consumer": "Consumed records now read their headers on demand from slices of the fetch buffer (completed_fetch, fetch_collector, consumer_record).",
+    "rust.integration": "The harness produces and consumes records with headers, including in the admin tests, and uses RecordHeaders directly in producer_test.",
+    "rust.integrity": "The integrity checks build RecordHeaders from consumed records' headers, which are now read lazily.",
+    "rust.lib": "Unit tests in common::header, common::record, common::utils, consumer, producer and ffi changed or cover the rewritten header, record and fetch code.",
+    "rust.performance": "Performance tests produce and consume through the changed record and header paths.",
+    "rust.producer": "producer_batch and DefaultRecord change how a record's headers are written into a batch.",
+    "rust.verifiable-clients": "The verifiable producer and consumer tests run the changed produce and consume paths.",
+    "rust.xtask": "The ffi_translation lint changed to allow the new C-only key-bytes view."
+  },
+  "rust": {
+    "chaos": [],
+    "consumer": [],
+    "integration": [],
+    "integrity": [],
+    "lib": [],
+    "performance": [],
+    "producer": [],
+    "verifiable-clients": [],
+    "xtask": []
+  },
+  "tree": "0f3f46665d47dd5b94f489848485b454c8638790",
+  "version": 2
+}

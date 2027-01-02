@@ -33,9 +33,15 @@ use crate::common::record::TimestampType;
 /// Java's record is not thread-safe because `headers()` hands out a mutable
 /// collection; here it hands out a shared reference, so the borrow rules make
 /// concurrent reads safe.
+///
+/// The keys and values of a fetched record's headers are views of the fetched
+/// data, where Java copies them on first read. A record with headers that is
+/// kept holds that data alive: the fetch response it came in, or, for a
+/// compressed batch, the buffer the record was decompressed into. To keep
+/// headers for long, copy the ones you need.
 // The `topic` is an `Arc<str>` shared cheaply across all records from the same
-// topic-partition (consumer-threading.md §27), and the headers are owned,
-// matching Java's allocation behavior.
+// topic-partition (consumer-threading.md §27). The headers of a fetched record
+// are one slice of its encoded header section, read on first access (§27).
 #[derive(Clone)]
 #[doc(alias = "org.apache.kafka.clients.consumer.ConsumerRecord")]
 pub struct ConsumerRecord<K, V> {
