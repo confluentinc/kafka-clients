@@ -18,13 +18,17 @@
 // read in the order they happened, so the application keys each event by its
 // order id: one key goes to one partition, and a partition keeps the order it
 // was written in. The producer keeps that order through retries. Here the
-// broker refuses the first produce requests, as a broker does while a
-// partition's leadership moves (NOT_LEADER_OR_FOLLOWER), while later batches
-// are on their way; the producer, idempotent by default, retries in
-// sequence, and each order's events land once, in order. The application
-// awaits each send() before the next, which is what orders them: sends not
-// awaited one by one have no order between them (README, "Ordering is the
-// caller's").
+// broker refuses six produce requests, as a broker does while a partition's
+// leadership moves (NOT_LEADER_OR_FOLLOWER), while later batches are on their
+// way; the producer, idempotent by default, retries in sequence, and each
+// order's events land once, in order. The application awaits each send()
+// before the next, which is what orders them: sends not awaited one by one
+// have no order between them (README, "Ordering is the caller's"). The
+// refusals come once the producer has written to every partition. A broker
+// takes any batch as the first one of a producer that it does not know, so if
+// it refuses a new producer's first batch and accepts the second, the first
+// no longer fits, and its records fail after delivery.timeout.ms. Java's
+// producer does the same.
 
 const assert = require('node:assert/strict');
 
@@ -54,7 +58,7 @@ const STEPS = ['created', 'paid', 'packed', 'shipped'];
 const PARTITIONS = 4;
 
 withInjector(
-  "the broker refuses the first produce requests: the producer retries them, and each order's events land once, in one partition, in the order they happened",
+  "the broker refuses six produce requests: the producer retries them, and each order's events land once, in one partition, in the order they happened",
   async () => {
     const topic = await newTopic('order-events', PARTITIONS);
     const clientId = freshName('orders-app');
@@ -62,12 +66,18 @@ withInjector(
     const orders = Array.from({ length: 50 }, (_, i) => `order-${i}`);
     /** @type {Delivery[]} */
     const deliveries = [];
+    // The orders' events come interleaved, each order's in step order: one
+    // step of every order, then, a little later, the next step.
+    /** @param {string} step */
+    const send = async (step) => {
+      for (const order of orders)
+        deliveries.push(await producer.send(new ProducerRecord({ topic, key: order, value: `${order}:${step}` })));
+    };
+    await send('created');
+    await producer.flush();
     await withFailingRequests({ handler: 'handleProduceRequest', clientId, count: 6, error: 'NOT_LEADER_OR_FOLLOWER' }, async () => {
-      // The orders' events come interleaved, each order's in step order: one
-      // step of every order, then, a little later, the next step.
-      for (const step of STEPS) {
-        for (const order of orders)
-          deliveries.push(await producer.send(new ProducerRecord({ topic, key: order, value: `${order}:${step}` })));
+      for (const step of STEPS.slice(1)) {
+        await send(step);
         await sleep(20);
       }
       await producer.flush();
