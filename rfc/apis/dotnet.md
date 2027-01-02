@@ -1,6 +1,6 @@
 # RFC: .NET client API
 
-- **Status:** Draft
+- **Status:** Proposed
 - **Audience:** users of Confluent's .NET client
 
 ## Summary
