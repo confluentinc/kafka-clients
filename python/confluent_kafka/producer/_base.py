@@ -77,6 +77,7 @@ from confluent_kafka._wait import result_sliced as result_sliced
 from confluent_kafka._wait import wait_sliced as wait_sliced
 from confluent_kafka.common.errors.timeout_error import TimeoutError as KafkaTimeoutError
 from confluent_kafka.common.kafka_error import KafkaError
+from confluent_kafka.common.kafka_future import _PENDING
 from confluent_kafka.common.metric_name import MetricName
 from confluent_kafka.common.node import Node
 from confluent_kafka.common.partition_info import PartitionInfo
@@ -264,7 +265,10 @@ def wait_futures(futures: list[_FutureState[Any]]) -> None:
     """Wait (as :func:`wait_sliced`) until every record future of ``futures``
     (the Python state under each ``KafkaFuture`` a ``send()`` returned) is
     done: the internal wait of ``flush()`` and ``commit_transaction()``, never
-    a public ``get()``."""
+    a public ``get()``. Only the futures still pending are waited for: the C
+    API returns those calls once every record's callback reported, and the
+    callback completes the record's future first, so usually none is left."""
+    futures = [future for future in futures if future._state == _PENDING]
     if not futures:
         return
     all_done = threading.Event()
