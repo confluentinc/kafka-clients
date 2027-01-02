@@ -74,6 +74,20 @@ class RecordMetadata:
         self._topic_partition = TopicPartition._of(topic, partition)
         return self
 
+    @classmethod
+    def _of(cls, topic_partition: TopicPartition, offset: int, timestamp: int,
+            serialized_key_size: int, serialized_value_size: int) -> RecordMetadata:
+        """:meth:`_from_ffi` over a TopicPartition the caller already has, by
+        position: the sync producer's completions share one per partition
+        within a run (see ``_send.completion_to_python``)."""
+        self = cls.__new__(cls)
+        self._offset = offset
+        self._timestamp = timestamp
+        self._serialized_key_size = serialized_key_size
+        self._serialized_value_size = serialized_value_size
+        self._topic_partition = topic_partition
+        return self
+
     def has_offset(self) -> bool:
         """Indicates whether the record metadata includes the offset."""
         return self._offset != _INVALID_OFFSET

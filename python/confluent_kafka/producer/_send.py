@@ -93,7 +93,9 @@ MetadataTuple = tuple[str, int, int, int, int, int]
 
 
 def completion_to_python(metadata_tuple: MetadataTuple | None, error: int, topic: str | None,
-                         partition: int | None) -> tuple[RecordMetadata, Exception | None]:
+                         partition: int | None,
+                         partitions: dict[tuple[str, int], TopicPartition] | None = None
+                         ) -> tuple[RecordMetadata, Exception | None]:
     """The ``(metadata, exception)`` of a completion, from what the delivery
     callback received: the metadata tuple and the BORROWED error handle, which
     is read here and never freed (its owner, the C API, frees it once the
@@ -107,15 +109,26 @@ def completion_to_python(metadata_tuple: MetadataTuple | None, error: int, topic
     :func:`failure_metadata`, as Java's ``AppendCallbacks`` replaces the null
     metadata of ``ProducerBatch.completeFutureAndFireCallbacks``; the FFI does
     not report the partition a batch had, so it is the record's own, or -1.
+
+    ``partitions``, when given, holds the TopicPartitions the metadata of one
+    completion run share, one per partition, filled here: Java builds every
+    record of a batch over the batch's one TopicPartition
+    (``FutureRecordMetadata.valueOrError``).
     """
     exception = cast("Exception", from_ffi_error(error, owned=False)) if error else None
     if metadata_tuple is None:
         return failure_metadata(topic, partition), exception
     (topic_, partition_, offset, timestamp, key_size, value_size) = metadata_tuple
-    metadata = RecordMetadata._from_ffi(
-        topic=topic_, partition=partition_, offset=offset, timestamp=timestamp,
-        serialized_key_size=key_size, serialized_value_size=value_size)
-    return metadata, exception
+    if partitions is None:
+        metadata = RecordMetadata._from_ffi(
+            topic=topic_, partition=partition_, offset=offset, timestamp=timestamp,
+            serialized_key_size=key_size, serialized_value_size=value_size)
+        return metadata, exception
+    key = (topic_, partition_)
+    tp = partitions.get(key)
+    if tp is None:
+        tp = partitions[key] = TopicPartition._of(topic_, partition_)
+    return RecordMetadata._of(tp, offset, timestamp, key_size, value_size), exception
 
 
 def reject_coroutine_callback(callback: Callable[..., object]) -> None:

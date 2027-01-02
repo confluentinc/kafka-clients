@@ -164,7 +164,7 @@ class _Completion:
     __slots__ = ("_producer", "_callback", "_future", "_topic", "_partition", "_untrack",
                  "outcome", "_waiter", "_fired", "completed")
 
-    def __init__(self, producer: object, callback: Callback | None,
+    def __init__(self, producer: Producer[Any, Any], callback: Callback | None,
                  future: _KafkaFutureImpl[RecordMetadata], topic: str | None, partition: int | None,
                  untrack: Callable[[_KafkaFutureImpl[RecordMetadata]], None]) -> None:
         self._producer = producer
@@ -198,7 +198,8 @@ class _Completion:
         # raising reports its exception (see _send); the C future, a flush()
         # and the transaction-end calls wait for that report.
         failure = self._complete(*completion_to_python(metadata_tuple, error, self._topic,
-                                                       self._partition))
+                                                       self._partition,
+                                                       self._producer._pump_partitions))
         if failure is not None:
             raise failure
 
@@ -264,6 +265,11 @@ class Producer(Generic[K, V], _ProducerState):
         # Set by the completion of a close() from a send() callback: the
         # completion thread tears the producer down and ends.
         self._teardown_on_completion_thread = False
+        # While the completion thread runs the queued callbacks: the
+        # TopicPartitions their metadata share, one per partition, for that run
+        # only (see _send.completion_to_python). None outside a run, where each
+        # record's metadata gets its own.
+        self._pump_partitions: dict[tuple[str, int], TopicPartition] | None = None
 
     def _after_start(self) -> None:
         thread = threading.Thread(target=self._run_completions, name=_COMPLETION_THREAD_NAME,
@@ -287,7 +293,11 @@ class Producer(Generic[K, V], _ProducerState):
             with self._pump_use() as counted:
                 if not counted:
                     return
-                _lib.Producer_poll(c_producer, _PUMP_WAIT_MS)
+                self._pump_partitions = {}
+                try:
+                    _lib.Producer_poll(c_producer, _PUMP_WAIT_MS)
+                finally:
+                    self._pump_partitions = None
             if self._teardown_on_completion_thread:
                 # The close() a callback asked for has completed (see close).
                 self._destroy()
